@@ -1,0 +1,68 @@
+name: Release to PyPI
+
+on:
+  push:
+    branches: [main]
+    paths: [pyproject.toml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    if: github.repository == 'google/doubleml-pipeline' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+        with:
+          python-version: '3.12'
+
+      - name: Check version against PyPI
+        id: check
+        run: |
+          VERSION=$(python3 -c 'import re, tomllib; v = tomllib.load(open("pyproject.toml", "rb"))["project"]["version"]; assert re.fullmatch(r"[0-9A-Za-z._+-]+", v), f"Invalid version: {v}"; print(v)')
+          STATUS=$(curl -s -o /dev/null -w '%{http_code}' "https://pypi.org/pypi/doubleml-pipeline/${VERSION}/json")
+          if [ "$STATUS" = "200" ]; then
+            echo "doubleml-pipeline==${VERSION} is already on PyPI; skipping."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          elif [ "$STATUS" != "404" ]; then
+            echo "::error::Unexpected HTTP ${STATUS} from PyPI." && exit 1
+          fi
+
+      - name: Install dependencies and build package
+        if: steps.check.outputs.skip != 'true'
+        run: |
+          python3 -m pip install --upgrade pip build keyring twine keyrings.google-artifactregistry-auth
+          python3 -m build
+
+      - name: Authenticate with OSS Exit Gate (WIF)
+        if: steps.check.outputs.skip != 'true'
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+        with:
+          workload_identity_provider: projects/305452601764/locations/global/workloadIdentityPools/builders/providers/github
+
+      - name: Upload package to OSS Exit Gate Artifact Registry
+        if: steps.check.outputs.skip != 'true'
+        run: |
+          python3 -m twine upload \
+            --repository-url https://us-python.pkg.dev/oss-exit-gate-prod/doubleml-pipeline--pypi \
+            dist/*
+
+      - name: Set up gcloud
+        if: steps.check.outputs.skip != 'true'
+        uses: google-github-actions/setup-gcloud@e427ad8a34f8676edf47cf7d7925499adf3eb74f # v2.2.1
+
+      - name: Trigger OSS Exit Gate publishing
+        if: steps.check.outputs.skip != 'true'
+        run: |
+          printf '{"publish_all":true}\n' > publish_all.json
+          gcloud storage cp publish_all.json gs://oss-exit-gate-prod-projects-bucket/doubleml-pipeline/pypi/manifests/publish_all.json
