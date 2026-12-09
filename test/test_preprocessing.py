@@ -119,6 +119,26 @@ class FeaturesTest(unittest.TestCase):
           unit_col=["geo", "item"],
       )
 
+  def test_lag_names_are_built_and_split_by_one_rule(self):
+    """``<column>_l<n>``: built by lag_column_name, read back by split_lag."""
+    self.assertEqual(features.lag_column_name("price", 3), "price_l3")
+    self.assertEqual(features.split_lag("price_l3"), ("price", 3))
+    self.assertEqual(features.split_lag("price"), ("price", 0))
+    # Only a lowercase `_l<n>` at the end of a name marks a lag.
+    for name in ("tv_l1_x", "Spend_TV_L1", "tv_lag1", "_l1"):
+      with self.subTest(name=name):
+        self.assertEqual(features.split_lag(name), (name, 0))
+    # create_lagged_features names its columns by the same rule.
+    df = pd.DataFrame({
+        "date": pd.date_range("2024-01-01", periods=4),
+        "tv": [1.0, 2.0, 3.0, 4.0],
+    })
+    out = features.create_lagged_features(df, ["tv"], [1, 2], "date")
+    for lag in (1, 2):
+      name = features.lag_column_name("tv", lag)
+      self.assertIn(name, out.columns)
+      self.assertEqual(features.split_lag(name), ("tv", lag))
+
   def test_create_amount_from_pct(self):
     """The amount given away is ``sales * d / (1 - d)``."""
     df = pd.DataFrame({

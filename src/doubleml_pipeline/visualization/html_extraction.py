@@ -586,7 +586,7 @@ def generate_html_report(output_dir: str) -> str | None:
   is_all_other_treatment = False
   if treatment_types:
     is_all_other_treatment = all(
-        ttype in ["percentage", "impressions", "price"]
+        ttype in io.NON_SPEND_TREATMENT_TYPES
         for ttype in treatment_types.values()
     )
 
@@ -744,7 +744,7 @@ def generate_html_report(output_dir: str) -> str | None:
 
   has_spend = any(t == "spend" for t in treatment_types.values())
   has_other_treatment = any(
-      t in ["percentage", "impressions", "price"]
+      t in io.NON_SPEND_TREATMENT_TYPES
       for t in treatment_types.values()
   )
 
@@ -976,7 +976,7 @@ def generate_html_report(output_dir: str) -> str | None:
 
   trt_opt_metrics = {}
   for t, ttype in treatment_types.items():
-    if ttype in ["percentage", "impressions", "price"]:
+    if ttype in io.NON_SPEND_TREATMENT_TYPES:
       path = os.path.join(
           output_dir,
           "step4_consolidated_results",
@@ -1050,7 +1050,7 @@ def generate_html_report(output_dir: str) -> str | None:
 
   yearly_summary = {}
   for t, ttype in treatment_types.items():
-    if ttype in ["percentage", "impressions", "price"]:
+    if ttype in io.NON_SPEND_TREATMENT_TYPES:
       yearly_summary[t] = extract_yearly_summary(
           os.path.join(
               output_dir,
@@ -1150,7 +1150,7 @@ def generate_html_report(output_dir: str) -> str | None:
     if (info or {}).get("phase4_fallback_to_linear"):
       ttype = treatment_types.get(t_name)
       key = (
-          t_name if ttype in ["percentage", "impressions", "price"] else "main"
+          t_name if ttype in io.NON_SPEND_TREATMENT_TYPES else "main"
       )
       phase4_fallback[key] = info
   phase4_fallback_json = _json_for_script(phase4_fallback)
@@ -1251,7 +1251,7 @@ def generate_html_report(output_dir: str) -> str | None:
 
   if has_other_treatment:
     for t, ttype in treatment_types.items():
-      if ttype in ["percentage", "impressions", "price"]:
+      if ttype in io.NON_SPEND_TREATMENT_TYPES:
         html += "\n" + "".join(
             '        <button class="tab-button" onclick="openTab(event,'
             f" {_js_arg(f'tab_{t}_roi_output_{number}')})\">"
@@ -1447,7 +1447,7 @@ def generate_html_report(output_dir: str) -> str | None:
   if has_other_treatment:
     peak_txt = _esc(peak_month)
     for t, ttype in treatment_types.items():
-      if ttype in ["percentage", "impressions", "price"]:
+      if ttype in io.NON_SPEND_TREATMENT_TYPES:
         bpath = f"step4_consolidated_results/roi_output/{t}"
         # The treatment name as HTML text / attribute value (ids, titles) and
         # as the argument of the inline handlers.

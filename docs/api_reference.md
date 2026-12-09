@@ -1038,6 +1038,23 @@ earlier (NaN when that date is absent).
     `unit_col` entry is not a column of `df`.
 -   `KeyError`: If one of `columns` is not a column of `df`.
 
+### Function: `lag_column_name`
+
+#### `lag_column_name(column, lag) -> str`
+
+The name of the lag `lag` of `column`: `'<column>_l<lag>'`. This function and
+`split_lag` are the one place that spells the naming rule of a lag;
+`create_lagged_features` names its columns with it.
+
+### Function: `split_lag`
+
+#### `split_lag(column) -> Tuple[str, int]`
+
+`'<base>_l<n>'` → `(base, n)`, the inverse of `lag_column_name`; `(column, 0)`
+for any other name. A column is a lag exactly when the returned order is 1 or
+more, and the `l` is lowercase (`Spend_TV_L1` is not a lag). The orchestrator,
+the price treatments and the charts recognize a lag with this function only.
+
 ### Function: `create_amount_from_pct`
 
 #### `create_amount_from_pct(df, sales_col, d_col, output_col) -> pd.DataFrame`
@@ -1131,13 +1148,6 @@ Splits one `treatment_types` entry — the type as a string, or a dict
 for `'price'`, its `BenchmarkSpec` (`METHOD_AUTO` when no benchmark is
 given; `None` for the other types). Unknown keys, a missing `'type'`, or a
 `benchmark` / `window` on a type other than `'price'` raise `ValueError`.
-
-### Function: `split_lag`
-
-#### `split_lag(column) -> Tuple[str, int]`
-
-`'<base>_l<n>'` → `(base, n)` (the naming of `create_lagged_features`);
-`(column, 0)` for any other name.
 
 ### Function: `resolve_auto`
 
@@ -3939,7 +3949,11 @@ is the single place that names the files of the Phase 0 output folder
 orchestrator (`workflow`) and the HTML report (`visualization.html_extraction`)
 agree on the names without importing each other. It also names
 `metadata.json` and the `step4_consolidated_results/` files that the
-orchestrator and the HTML report consume (the Phase 4 constants below).
+orchestrator and the HTML report consume (the Phase 4 constants below), and
+the treatment types: `TREATMENT_TYPES = ('spend', 'impressions',
+'percentage', 'price')`, the values of `treatment_types`, and
+`NON_SPEND_TREATMENT_TYPES`, the three of them that are not money and
+therefore need the cost column of `treatment_spend_cols`.
 
 ### Constants (`step0_saturation/` file names)
 

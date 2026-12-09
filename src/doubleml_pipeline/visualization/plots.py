@@ -30,6 +30,7 @@ import warnings
 
 from doubleml_pipeline.evaluation import sensitivity
 from doubleml_pipeline.models import saturation
+from doubleml_pipeline.preprocessing import features
 from doubleml_pipeline.utils import io as pipeline_io
 import matplotlib
 
@@ -1741,7 +1742,7 @@ def plot_cate_scatter_matrix(
         df_1a_consolidated[[
             c
             for c in d_cols
-            if not re.search(r'_l\d+$', c, flags=re.IGNORECASE)
+            if not features.split_lag(c)[1]
         ]]
         .sum(axis=1)
         .values
@@ -2038,7 +2039,7 @@ def plot_cate_response_curves(
         df_1a_consolidated[[
             c
             for c in d_cols
-            if not re.search(r'_l\d+$', c, flags=re.IGNORECASE)
+            if not features.split_lag(c)[1]
         ]]
         .sum(axis=1)
         .values.astype(float)

@@ -487,6 +487,44 @@ class PlotsTest(unittest.TestCase):
 
   @mock.patch("matplotlib.pyplot.close")
   @mock.patch("matplotlib.pyplot.savefig")
+  def test_cate_scatter_matrix_total_leaves_out_lagged_treatments(
+      self, mock_savefig, mock_close
+  ):
+    """The total cell plots the sum of the treatments that are not lags."""
+    del mock_savefig, mock_close
+    frame = self._scatter_frame().rename(
+        columns={
+            "digital_spend": "tv_spend_l1",
+            "estimated_incremental_KPI_digital_spend": (
+                "estimated_incremental_KPI_tv_spend_l1"
+            ),
+        }
+    )
+    d_cols = ["tv_spend", "tv_spend_l1"]
+    # Without a continuous covariate the cells hold the dots only.
+    plots.plot_cate_scatter_matrix(
+        frame,
+        d_cols,
+        [],
+        ["holiday"],
+        {d: f"CATE_{d} = 1.0" for d in d_cols},
+        "unused.png",
+    )
+    total_cell = next(
+        ax
+        for ax in plt.gcf().axes
+        if self._unwrap(ax.get_xlabel()) == "Total Treatment (Excl. Lags)"
+    )
+    x_values = np.concatenate([
+        np.asarray(dots.get_offsets())[:, 0]
+        for dots in total_cell.collections
+    ])
+    np.testing.assert_allclose(
+        np.sort(x_values), np.sort(frame["tv_spend"].to_numpy())
+    )
+
+  @mock.patch("matplotlib.pyplot.close")
+  @mock.patch("matplotlib.pyplot.savefig")
   def test_cate_scatter_matrix_uses_large_fonts(self, mock_savefig, mock_close):
     """Labels are large enough to stay legible once the report scales the png."""
     del mock_savefig, mock_close
@@ -1717,7 +1755,7 @@ class GenerateHtmlReportTest(unittest.TestCase):
         " | final decision: True",
     )
 
-  def _header_lines_with_default_cate_settings(self, treatments):
+  def _header_lines_with_default_cate_settings(self, treatments, **metadata):
     """Header rows of a run whose treatments use the default CATE settings.
 
     The summary CSV has the columns the pipeline writes: one row per treatment
@@ -1725,6 +1763,8 @@ class GenerateHtmlReportTest(unittest.TestCase):
 
     Args:
       treatments: The treatment columns of the run.
+      **metadata: Entries of ``metadata.json`` that replace the default ones
+        (every treatment is a `spend` treatment by default).
 
     Returns:
       The rows of the header box as text, in order.
@@ -1751,6 +1791,7 @@ class GenerateHtmlReportTest(unittest.TestCase):
               "treatment_types": dict.fromkeys(treatments, "spend"),
               "x_cols_list": [["price"]] * n,
               "date_col": "date",
+              **metadata,
           },
       )
       summary.to_csv(
@@ -1786,6 +1827,60 @@ class GenerateHtmlReportTest(unittest.TestCase):
         "CATE Structure: auto_additive, auto_additive, CATE DF: 3.0, 3.0,"
         " CATE Degree: 2.0, 2.0, CATE Intercept: 0.0, 0.0",
         lines,
+    )
+
+  def test_header_counts_the_roi_of_non_spend_treatments_on_their_spend(self):
+    """Without a spend treatment the ROI is the KPI per treatment spend."""
+    # A spend treatment is the money: the totals of the summary as they are.
+    lines = self._header_lines_with_default_cate_settings(["tv_spend"])
+    self.assertEqual(lines[0], "Input: 25 | Incremental KPI: 50 | ROI: 2.00")
+    # A discount rate is not money: the total of its cost column is the spend.
+    lines = self._header_lines_with_default_cate_settings(
+        ["discount"],
+        treatment_types={"discount": "percentage"},
+        treatment_spend_cols={"discount": "discount_cost"},
+        treatment_spend_totals={"discount": 200.0},
+    )
+    self.assertEqual(
+        lines[0],
+        "Input (treatment): 25 | Input (treatment spend): 200 | Incremental"
+        " KPI: 50 | ROI (incremental KPI / treatment spend): 0.25",
+    )
+
+  def test_linear_fallback_notice_has_the_key_of_its_optimization_tab(self):
+    """The notice is under "main" for a spend treatment, else its name."""
+    notice = {
+        "phase4_fallback_to_linear": True,
+        "phase4_fallback_reason": (
+            "saturation was not identified; falling back to linear"
+            " optimization"
+        ),
+    }
+
+    def embedded(treatment, treatment_type, record):
+      html = self._html_of_run({
+          "treatment_cols": [treatment],
+          "outcome_col": "sales",
+          "treatment_types": {treatment: treatment_type},
+          "treatment_spend_cols": {treatment: f"{treatment}_cost"},
+          "x_cols_list": [["price"]],
+          "date_col": "date",
+          "saturation_family": "tanh",
+          "phase4_optimization": {treatment: record},
+      })
+      return json.loads(
+          re.search(r"const phase4Fallback = (.*);\n", html).group(1)
+      )
+
+    # The optimization tab of the spend treatments reads the key "main"; the
+    # tab of a non-spend treatment reads the name of the treatment.
+    self.assertEqual(embedded("tv_spend", "spend", notice), {"main": notice})
+    self.assertEqual(
+        embedded("discount", "percentage", notice), {"discount": notice}
+    )
+    # No fallback, no notice.
+    self.assertEqual(
+        embedded("tv_spend", "spend", {"phase4_fallback_to_linear": False}), {}
     )
 
   def test_header_names_the_price_benchmark_and_investment(self):

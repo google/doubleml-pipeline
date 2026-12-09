@@ -50,6 +50,7 @@ from .evaluation import saturation_evaluation
 from .evaluation import selection
 from .evaluation import sensitivity
 from .models import saturation as saturation_lib
+from .preprocessing import features
 from .preprocessing import price_benchmark
 from .preprocessing import scalers
 from .utils import io
@@ -732,7 +733,7 @@ class CausalWorkflowOrchestrator:
     # treatment (a lag of a price is a price): an error, not a default.
     given = set(treatment_types or {})
     for d_col in self.d_cols:
-      base, lag = price_benchmark.split_lag(d_col)
+      base, lag = features.split_lag(d_col)
       if not lag or d_col in given or base not in given:
         continue
       if self.treatment_types[base] != "spend":
@@ -1216,11 +1217,10 @@ class CausalWorkflowOrchestrator:
     """
     for d_col in self.d_cols:
       ttype = self.treatment_types.get(d_col, "spend")
-      if ttype not in ["spend", "impressions", "percentage", "price"]:
+      if ttype not in io.TREATMENT_TYPES:
         raise ValueError(
             f"Invalid treatment_type '{ttype}' for column '{d_col}'. "
-            "treatment_type must be one of: 'spend', 'impressions', "
-            "'percentage', or 'price'."
+            f"treatment_type must be one of {list(io.TREATMENT_TYPES)}."
         )
       if ttype == "percentage":
         if d_col in df.columns:
@@ -1241,7 +1241,7 @@ class CausalWorkflowOrchestrator:
               f" 'sales_col' ('{self.sales_col}') was not provided in"
               " dataframe."
           )
-      elif ttype in ["spend", "impressions", "price"]:
+      else:
         if d_col in df.columns:
           vals = df[d_col].dropna().values
           if len(vals) > 0 and np.all((vals >= 0.0) & (vals <= 1.0)):
@@ -1563,7 +1563,7 @@ class CausalWorkflowOrchestrator:
     """
     reserved: Dict[str, str] = {}
     for base, members in bases.items():
-      lags = {price_benchmark.split_lag(d_col)[1] for d_col in members}
+      lags = {features.split_lag(d_col)[1] for d_col in members}
       for lag in sorted(lags | {0}):
         for name in price_benchmark.output_names(base, lag).values():
           reserved.setdefault(name, base)
@@ -1649,7 +1649,7 @@ class CausalWorkflowOrchestrator:
       )
     bases: Dict[str, List[str]] = {}
     for d_col in price_cols:
-      base, _ = price_benchmark.split_lag(d_col)
+      base, _ = features.split_lag(d_col)
       bases.setdefault(base, []).append(d_col)
     self._check_price_output_names(df, bases)
     self._price_config_backup = {
@@ -1681,7 +1681,7 @@ class CausalWorkflowOrchestrator:
     records: Dict[str, Dict[str, Any]] = {}
     delta: Optional[pd.Timedelta] = None
     for base, members in bases.items():
-      lag_members = [d for d in members if price_benchmark.split_lag(d)[1]]
+      lag_members = [d for d in members if features.split_lag(d)[1]]
       spec = self._price_spec_for(base, members)
       if spec.method == price_benchmark.METHOD_AS_IS:
         # Nothing is computed from the price column, which need not exist.
@@ -1731,7 +1731,7 @@ class CausalWorkflowOrchestrator:
 
       if resolved.method == price_benchmark.METHOD_AS_IS:
         for d_col in members:
-          _, lag = price_benchmark.split_lag(d_col)
+          _, lag = features.split_lag(d_col)
           counts = price_benchmark.gap_counts(df_out[d_col])
           self._warn_negative_gaps(d_col, counts["n_rows_gap_negative"])
           cost = self._price_investment_column(
@@ -1778,7 +1778,7 @@ class CausalWorkflowOrchestrator:
           df_out, base, names["benchmark"], resolved, group_cols
       )
       for d_col in members:
-        _, lag = price_benchmark.split_lag(d_col)
+        _, lag = features.split_lag(d_col)
         if lag:
           if delta is None:
             delta = price_benchmark.period_delta(
@@ -2461,7 +2461,7 @@ class CausalWorkflowOrchestrator:
     info["n_rows_cost_formula_checked"] = n_rows
     info["n_rows_cost_formula_match"] = n_match
     all_match = n_rows > 0 and n_match == n_rows
-    if price_benchmark.split_lag(d_col)[1]:
+    if features.split_lag(d_col)[1]:
       reason = "a lagged treatment"
     elif not all_match:
       reason = (
@@ -4050,7 +4050,7 @@ class CausalWorkflowOrchestrator:
     group_cols = [
         c
         for c in self.d_cols
-        if re.sub(r"_l\d+$", "", c) == treatment_base_name
+        if features.split_lag(c)[0] == treatment_base_name
     ]
     if not group_cols:
       return {}
@@ -4187,7 +4187,7 @@ class CausalWorkflowOrchestrator:
           })
 
         rows.append(row)
-        if not re.search(r"_l\d+$", d_col):
+        if not features.split_lag(d_col)[1]:
           sum_input_total += t_input
         sum_kpi_total += t_kpi
 
@@ -4354,7 +4354,7 @@ class CausalWorkflowOrchestrator:
         })
 
       rows.append(row)
-      if not re.search(r"_l\d+$", d_col):
+      if not features.split_lag(d_col)[1]:
         sum_input_total_all += t_input
       sum_kpi_total_all += t_kpi
 
@@ -4411,9 +4411,9 @@ class CausalWorkflowOrchestrator:
   def treatment_lag_covariates(self) -> Dict[str, List[str]]:
     """Lags of a treatment used as covariates, per treatment.
 
-    ``preprocessing.features.create_lagged_features`` names the lag ``p`` of
-    column ``c`` ``f"{c}_l{p}"``; a column of that form built from a
-    treatment column is a function of PAST treatment.
+    A lag of a treatment column (a name that ``features.split_lag`` splits
+    into the treatment and a lag order of 1 or more) is a function of PAST
+    treatment.
 
     Returns:
       ``{d_col: [lag columns found in x_cols or covariates_for_cate]}``,
@@ -4421,13 +4421,16 @@ class CausalWorkflowOrchestrator:
     """
     found: Dict[str, List[str]] = {}
     for idx, d_col in enumerate(self.d_cols):
-      pattern = re.compile(rf"^{re.escape(str(d_col))}_l\d+$")
       candidates = list(self.x_cols_list[idx]) + list(
           self.covariates_for_cate_list[idx] or []
       )
-      lags = sorted({c for c in candidates if pattern.match(str(c))})
+      lags = set()
+      for candidate in candidates:
+        base, lag = features.split_lag(str(candidate))
+        if lag and base == str(d_col):
+          lags.add(candidate)
       if lags:
-        found[d_col] = lags
+        found[d_col] = sorted(lags)
     return found
 
   def _warn_treatment_lag_covariates(self) -> None:
@@ -5185,7 +5188,9 @@ class CausalWorkflowOrchestrator:
           index=False,
       )
     df_3b_concat = pd.concat(all_best_models_3b, ignore_index=True)
-    is_lag = df_3b_concat["Channel"].str.contains(r"_l\d+$", regex=True)
+    is_lag = df_3b_concat["Channel"].map(
+        lambda channel: bool(features.split_lag(str(channel))[1])
+    )
     sum_input = df_3b_concat.loc[~is_lag, "total_input"].sum()
     sum_kpi = df_3b_concat["total_estimated_incremental_KPI"].sum()
 
@@ -5276,7 +5281,7 @@ class CausalWorkflowOrchestrator:
       total_est_sales += b_data["df_1a"][c_kpi].values
       total_lower_ci += b_data["df_1a"][c_low].values
       total_upper_ci += b_data["df_1a"][c_upp].values
-      if not re.search(r"_l\d+$", d_col, flags=re.IGNORECASE):
+      if not features.split_lag(d_col)[1]:
         total_input_series += b_data["df_1a"][d_col].values
       if self.ground_truth_existence:
         total_gt_sales += (
@@ -5356,7 +5361,7 @@ class CausalWorkflowOrchestrator:
     for d_col in self.d_cols:
       ttype = self.treatment_types.get(d_col, "spend")
 
-      if ttype in ["percentage", "impressions", "price"]:
+      if ttype in io.NON_SPEND_TREATMENT_TYPES:
         financial_spend_col = self.treatment_spend_cols.get(d_col)
         if not financial_spend_col or not self.sales_col:
           warnings.warn(
@@ -5366,7 +5371,7 @@ class CausalWorkflowOrchestrator:
           )
           continue
 
-      if ttype in ["percentage", "impressions", "spend", "price"]:
+      if ttype in io.TREATMENT_TYPES:
         financial_spend_col = self.treatment_spend_cols.get(d_col)
 
         if (
@@ -5850,7 +5855,7 @@ class CausalWorkflowOrchestrator:
 
     base_channels = {}
     for d_col in self.d_cols:
-      base_name = re.sub(r"_l\d+$", "", d_col)
+      base_name = features.split_lag(d_col)[0]
       if base_name not in base_channels:
         base_channels[base_name] = []
       base_channels[base_name].append(d_col)

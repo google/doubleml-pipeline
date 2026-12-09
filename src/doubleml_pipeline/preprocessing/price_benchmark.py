@@ -62,6 +62,7 @@ import dataclasses
 import re
 from typing import Any, Dict, List, Optional, Tuple
 
+from doubleml_pipeline.preprocessing import features
 import numpy as np
 import pandas as pd
 
@@ -91,7 +92,6 @@ INVESTMENT_SUFFIX = "_investment"
 
 _QUANTILE_PATTERN = re.compile(r"^q_(\d+)$")
 _WINDOW_PATTERN = re.compile(r"^(\d+)([WD])$")
-_LAG_PATTERN = re.compile(r"^(?P<base>.+)_l(?P<lag>\d+)$")
 
 
 @dataclasses.dataclass(frozen=True)
@@ -284,24 +284,6 @@ def parse_treatment_type(
       )
     return ttype, None
   return ttype, parse_benchmark(benchmark, window, where=where)
-
-
-def split_lag(column: str) -> Tuple[str, int]:
-  """Splits ``"<base>_l<n>"`` into ``(base, n)``; ``(column, 0)`` otherwise.
-
-  ``preprocessing.features.create_lagged_features`` names the lag ``n`` of
-  column ``c`` ``f"{c}_l{n}"``.
-
-  Args:
-    column: A column name.
-
-  Returns:
-    The base column and the lag order (``0`` for a column that is not a lag).
-  """
-  match = _LAG_PATTERN.match(str(column))
-  if not match:
-    return str(column), 0
-  return match.group("base"), int(match.group("lag"))
 
 
 def resolve_auto(spec: BenchmarkSpec, prices: pd.Series) -> BenchmarkSpec:
@@ -582,9 +564,9 @@ def gap_counts(gap: pd.Series) -> Dict[str, int]:
 def output_names(base: str, lag: int = 0) -> Dict[str, str]:
   """The output column names of the price treatment ``base`` (lag ``lag``).
 
-  The lag order stays a ``_l<n>`` suffix (``price_gap_l1``), the convention of
-  ``create_lagged_features`` that the orchestrator relies on to group the lags
-  of a treatment with their base.
+  The lag order stays a ``_l<n>`` suffix (``price_gap_l1``), the name that
+  ``features.lag_column_name`` gives and by which the orchestrator groups the
+  lags of a treatment with their base.
 
   Args:
     base: The base price column.
@@ -593,9 +575,12 @@ def output_names(base: str, lag: int = 0) -> Dict[str, str]:
   Returns:
     ``{"gap", "benchmark", "investment"}`` -> column name.
   """
-  suffix = f"_l{lag}" if lag else ""
-  return {
-      "gap": f"{base}{GAP_SUFFIX}{suffix}",
+  names = {
+      "gap": f"{base}{GAP_SUFFIX}",
       "benchmark": f"{base}{BENCHMARK_SUFFIX}",
-      "investment": f"{base}{INVESTMENT_SUFFIX}{suffix}",
+      "investment": f"{base}{INVESTMENT_SUFFIX}",
   }
+  if lag:
+    for key in ("gap", "investment"):
+      names[key] = features.lag_column_name(names[key], lag)
+  return names

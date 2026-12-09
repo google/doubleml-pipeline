@@ -1727,27 +1727,39 @@ def _frame(n_geo=3, n_items=2, n_weeks=12, seed=0):
   return df, theta
 
 
+def _total_metrics(out_dir):
+  """The row of ``optimization_metrics.csv`` for all geos and all items."""
+  metrics = pd.read_csv(
+      os.path.join(out_dir, "007_optimization", "optimization_metrics.csv")
+  )
+  return metrics[
+      (metrics["target_geo"] == "all") & (metrics["target_item"] == "all")
+  ].iloc[0]
+
+
 class OptimizeSaturationFrameTest(unittest.TestCase):
   """The allocation and its outputs at the frame level."""
 
   def _run(self, df, theta, out_dir, **kwargs):
+    """Runs the optimizer; ``kwargs`` add to or replace the settings below."""
+    settings = dict(
+        treatment="spend",
+        treatment_amt="spend",
+        family="exp",
+        alpha=0.05,
+        t_ref=40.0,
+        outcome_col="sales",
+        date_col="date",
+        geo_col="geo",
+        item_col="item",
+        sales_col="sales",
+    )
+    settings.update(kwargs)
+    if "periods" not in settings:
+      settings["periods"] = (df["date"].iloc[0], df["date"].iloc[-1])
     with mock.patch.object(optimization, "_plot_saturation_optimization"):
       return optimization.optimize_saturation(
-          df_1a_consolidated=df,
-          treatment="spend",
-          treatment_amt="spend",
-          periods=(df["date"].iloc[0], df["date"].iloc[-1]),
-          family="exp",
-          alpha=0.05,
-          theta=theta,
-          t_ref=40.0,
-          outcome_col="sales",
-          date_col="date",
-          geo_col="geo",
-          item_col="item",
-          sales_col="sales",
-          out_dir=out_dir,
-          **kwargs,
+          df_1a_consolidated=df, theta=theta, out_dir=out_dir, **settings
       )
 
   def test_units_caps_and_statistics(self):
@@ -1801,6 +1813,14 @@ class OptimizeSaturationFrameTest(unittest.TestCase):
     self.assertEqual(int(total["n_units"]), len(df))
     self.assertEqual(int(total["n_units_excluded_negative_roi"]), 5)
     self.assertGreaterEqual(total["marginal_roi_at_optimum"], 0.0)
+    # Before the optimization: the cost, the incremental KPI and their ratio.
+    cost = df["spend"].sum()
+    kpi = df["estimated_incremental_KPI_spend"].sum()
+    self.assertAlmostEqual(total["total_cost_of_treatment_in_periods"], cost)
+    self.assertAlmostEqual(total["incremental_KPI_spend"], kpi)
+    self.assertAlmostEqual(total["roi_spend"], kpi / cost)
+    # The reference point of the response in raw units, as it was passed.
+    self.assertEqual(total["T_ref_raw"], 40.0)
     # The incremental-KPI / ROI columns are still adjacent to their totals.
     cols = list(metrics.columns)
     self.assertEqual(
@@ -1867,6 +1887,32 @@ class OptimizeSaturationFrameTest(unittest.TestCase):
     self.assertEqual(set(metrics["target_geo"]), {"all", "G0", "G2"})
     self.assertEqual(set(metrics["target_item"]), {"all", "I1"})
 
+  def test_period_without_a_start_and_frame_without_dates(self):
+    """No start: from the first date.  No date column: every row is a unit."""
+    df, theta = _frame()
+    end = df["date"].unique()[5]
+    in_scope = (df["date"] <= end).to_numpy()
+    with tempfile.TemporaryDirectory() as out_dir:
+      out = self._run(df, theta, out_dir, periods=(None, end))
+      total = _total_metrics(out_dir)
+    self.assertEqual(int(total["n_units"]), int(in_scope.sum()))
+    self.assertAlmostEqual(total["budget"], df.loc[in_scope, "spend"].sum())
+    np.testing.assert_allclose(
+        out.loc[~in_scope, "optimized_spend"], df.loc[~in_scope, "spend"]
+    )
+    # A frame without a date column has no period to select rows by.
+    with tempfile.TemporaryDirectory() as out_dir:
+      self._run(
+          df.drop(columns=["date"]),
+          theta,
+          out_dir,
+          periods=(None, None),
+          date_col=None,
+      )
+      total = _total_metrics(out_dir)
+    self.assertEqual(int(total["n_units"]), len(df))
+    self.assertAlmostEqual(total["budget"], df["spend"].sum())
+
   def test_roi_target_mode_in_the_frame(self):
     """Verifies frame-level optimization metrics and caps in roi_target mode."""
     df, theta = _frame()
@@ -1889,6 +1935,40 @@ class OptimizeSaturationFrameTest(unittest.TestCase):
     )
     cell_max = df.groupby(["geo", "item"])["spend"].transform("max")
     self.assertTrue((out["optimized_spend"] <= cell_max + 1e-9).all())
+
+  def test_metrics_record_the_budget_settings_of_a_fixed_budget_only(self):
+    """``budget_increment`` and ``budget_reallocate`` belong to "fixed"."""
+    df, theta = _frame()
+    totals = {}
+    for mode in ("fixed", "roi_target"):
+      with tempfile.TemporaryDirectory() as out_dir:
+        self._run(
+            df,
+            theta,
+            out_dir,
+            threshold_roi=0.05,
+            budget_mode=mode,
+            budget_increment=0.1,
+            budget_reallocate=False,
+        )
+        totals[mode] = _total_metrics(out_dir)
+    self.assertAlmostEqual(totals["fixed"]["budget_increment"], 0.1)
+    self.assertFalse(totals["fixed"]["budget_reallocate"])
+    self.assertAlmostEqual(totals["fixed"]["budget"], 1.1 * df["spend"].sum())
+    # roi_target has no budget: the two settings are left empty.
+    self.assertTrue(pd.isna(totals["roi_target"]["budget_increment"]))
+    self.assertTrue(pd.isna(totals["roi_target"]["budget_reallocate"]))
+
+  def test_a_second_run_writes_into_the_same_output_folder(self):
+    """Running again with the same ``out_dir`` replaces the outputs."""
+    df, theta = _frame()
+    with tempfile.TemporaryDirectory() as out_dir:
+      self._run(
+          df, theta, out_dir, threshold_roi=0.05, budget_mode="roi_target"
+      )
+      self._run(df, theta, out_dir, threshold_roi=0.05)
+      total = _total_metrics(out_dir)
+    self.assertEqual(total["budget_mode"], "fixed")
 
   def test_threshold_roi_type_in_the_frame(self):
     """The metrics name the type; "marginal" stops at a marginal ROI of r."""

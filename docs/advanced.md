@@ -206,7 +206,8 @@ written to `metadata.json["phase4_optimization"]` and
 
 A lagged treatment is recognized **by its name only**: `<column>_l<n>`, the
 name that `create_lagged_features` gives (`discount_l1` is `discount` one
-period earlier). A lag under another name (`prev_discount`) is read as a
+period earlier; the `l` is lowercase). A lag under another name
+(`prev_discount`, `discount_L1`) is read as a
 treatment of the current period: if its cost column equals
 `sales_col × d / (1 − d)` on every row, it gets `sales_coupled`, although
 that cost was paid on the sales of an earlier period. Therefore:

@@ -392,11 +392,8 @@ class ShiftTest(unittest.TestCase):
     })
     self.assertEqual(pb.period_delta(df, "date", ["g"]), pd.Timedelta(days=1))
 
-  def test_split_lag_and_output_names(self):
-    """``<base>_l<n>`` is split; output names keep the lag suffix last."""
-    self.assertEqual(pb.split_lag("price"), ("price", 0))
-    self.assertEqual(pb.split_lag("price_l3"), ("price", 3))
-    self.assertEqual(pb.split_lag("tv_l1_x"), ("tv_l1_x", 0))
+  def test_output_names(self):
+    """The output names of a lag keep the lag suffix last."""
     self.assertEqual(
         pb.output_names("price"),
         {
@@ -410,7 +407,7 @@ class ShiftTest(unittest.TestCase):
     self.assertEqual(names["investment"], "price_investment_l2")
     # The lag suffix stays at the end: the orchestrator groups the lags of a
     # treatment with their base by stripping `_l<n>`.
-    self.assertEqual(pb.split_lag(names["gap"]), ("price_gap", 2))
+    self.assertEqual(features.split_lag(names["gap"]), ("price_gap", 2))
 
 
 class InvestmentTest(unittest.TestCase):

@@ -14,9 +14,39 @@
 
 """Module providing feature engineering utilities such as lag generation."""
 
-from typing import List, Optional, Union
+import re
+from typing import List, Optional, Tuple, Union
 
 import pandas as pd
+
+# The name of a lag: ``<column>_l<n>`` is the lag ``n`` of ``<column>``.  The
+# package builds such a name with `lag_column_name` and recognizes one with
+# `split_lag`; no other place spells the rule.
+_LAG_PATTERN = re.compile(r"^(?P<base>.+)_l(?P<lag>\d+)$")
+
+
+def lag_column_name(column: str, lag: int) -> str:
+  """Returns the name of the lag ``lag`` of ``column``: ``<column>_l<lag>``."""
+  return f"{column}_l{lag}"
+
+
+def split_lag(column: str) -> Tuple[str, int]:
+  """Splits ``"<base>_l<n>"`` into ``(base, n)``; ``(column, 0)`` otherwise.
+
+  The inverse of :func:`lag_column_name`: a column is a lag exactly when the
+  returned order is 1 or more.  The ``l`` is lowercase, as
+  :func:`create_lagged_features` writes it.
+
+  Args:
+    column: A column name.
+
+  Returns:
+    The base column and the lag order (``0`` for a column that is not a lag).
+  """
+  match = _LAG_PATTERN.match(str(column))
+  if not match:
+    return str(column), 0
+  return match.group("base"), int(match.group("lag"))
 
 
 def create_lagged_features(
@@ -116,7 +146,7 @@ def create_lagged_features(
     lookup = lookup.loc[~lookup.index.duplicated(keep="last")]
 
     for p in v_periods:
-      lag_col_name = f"{col}_l{p}"
+      lag_col_name = lag_column_name(col, p)
       target_date = temp_date - (p * period_delta)
 
       if present_unit_cols:

@@ -19,7 +19,8 @@ files of the Phase 0 output folder ``step0_saturation/``, so the
 writer (``evaluation.saturation_evaluation``), the figures
 (``visualization.plots``), the orchestrator (``workflow``) and the HTML
 report (``visualization.html_extraction``) agree on the names without
-importing each other.
+importing each other.  For the same reason it names the treatment types
+(``TREATMENT_TYPES``).
 
 Every ``step0_saturation/`` file name carries a prefix that states which part
 of Phase 0 it belongs to, so the folder can be read on its own:
@@ -48,6 +49,14 @@ import os
 from typing import Any, Dict, Tuple
 import cloudpickle as cp
 import pandas as pd
+
+# ---------------------------------------------------------------------------
+# The treatment types (``treatment_types``; recorded in metadata.json).
+# ---------------------------------------------------------------------------
+# A treatment of one of these types is not money: its ROI and its
+# optimization need the cost column of ``treatment_spend_cols``.
+NON_SPEND_TREATMENT_TYPES = ("impressions", "percentage", "price")
+TREATMENT_TYPES = ("spend",) + NON_SPEND_TREATMENT_TYPES
 
 # ---------------------------------------------------------------------------
 # step0_saturation/ -- summary_: the result of the alpha selection.
