@@ -2016,18 +2016,29 @@ contours. Includes formatted CATE mathematical equations.
 -   `cate_stats_dict` *(Optional[dict])*: `{treatment: {"coef", "pvalue",
     "stderr"}}` for the "P-value & Std Err" box.
 
-**Returns:** a dict with `axis_limits` — `{(row, col): (xlim, ylim)}` of every
-cell (with several treatments, row `len(d_cols)` is the total row), the axis
-scales the chart was saved with — and `legend_fontsize`, the font size of the
+**Returns:** a dict with `axis_limits` — `{(i, j): (xlim, ylim)}` of the cell
+of treatment `i` (with several treatments, `i = len(d_cols)` is the total) and
+continuous covariate `j`, whichever way the grid is drawn; the axis scales the
+chart was saved with — and `legend_fontsize`, the font size of the
 "Binary Covariates" legend in points, which `plot_cate_response_curves` takes
 so that its legend matches.
 
 **Layout:** the grid holds one square cell per (treatment, continuous covariate)
-pair plus, with several treatments, a trailing "total" row (with one treatment
-that row would repeat the row of the treatment). Every cell is a 6-inch square
+pair plus, with several treatments, the cells of a trailing "total" (with one
+treatment they would repeat the cells of the treatment). The grid is never
+wider than tall: a treatment (or the total) takes a row and a covariate a
+column, unless that gives fewer rows than columns; the grid is then drawn the
+other way round, a covariate per row and a treatment (or the total) per
+column. One treatment with ten continuous covariates is therefore drawn as ten
+rows of one cell, not as one row of ten cells; four treatments and their total
+with one covariate stay five rows of one cell. The colorbar of a covariate
+sits to the right of the last column of the grid, so the grid drawn the other
+way round shows one for every covariate. Every cell is a 6-inch square
 — the same size in this chart and in `plot_cate_response_curves`, so the HTML
 report can show the two pngs with equal cells and fonts — and the grid width
 and figure height follow from the cell size, the spacing and the margins. The
+chart title keeps one distance from the top edge of the png whatever the
+number of rows, so it stays above the titles of the first row of cells. The
 right-hand column (the "Binary Covariates"
 legend, the "Estimated CATE Functions" box and the "P-value & Std Err" box) is
 sized from its monospace font so that the three boxes span it edge to edge —
@@ -2069,8 +2080,8 @@ matrix). The chart is drawn on the layout of the scatter matrix with one
 column of cells: the cells are stacked in that column and the
 `Binary Covariates` legend sits at the top of the right-hand column, in the
 place, the width and the font of the scatter matrix's legend (its entries
-take the font size `legend_fontsize`). With several treatments the report
-shows the two charts side by side.
+take the font size `legend_fontsize`). The report shows the chart to the right
+of the scatter matrix.
 
 Instead of the dots every cell shows, per binary-covariate combination (same
 colour as its dots, translucent, no dots), the response curve
@@ -2377,10 +2388,11 @@ treatments that disagree the decision is listed as `<treatment>:
 without the user's selection show `user selection: n/a (older metadata)`.
 
 **CATE charts (`004_cate`):** the scatter matrix and the response curves each
-sit in a tile, and the two tiles have one width. With one treatment the tiles
-span the tab, the scatter matrix above the response curves; with several
-treatments they sit side by side, each taking half of the tab, and the
-response curves are stacked in a column like the rows of the scatter matrix.
+sit in a tile, and the two tiles have one width. The tiles sit side by side,
+each taking half of the tab, the scatter matrix to the left of the response
+curves, whatever the number of treatments; a tile is as tall as its own chart.
+The cell grid of either chart is at least as tall as wide (see
+`plot_cate_scatter_matrix`), so each chart fits its half of the tab.
 The two charts are drawn with cells of one size, and a tile shows its png at
 the scale common to both (the wider png fills its tile, the other takes a
 proportional share of its tile), so their cells and fonts match on screen.

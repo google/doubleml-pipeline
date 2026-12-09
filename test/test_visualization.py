@@ -19,7 +19,9 @@
   colour scheme) and the value formatting of the stats table.
 * The CATE scatter matrix and the CATE response curves: square cells, large
   fonts, wrapped long names that stay inside the figure, the aligned right
-  column of the scatter matrix, the response curves drawn on the layout of
+  column of the scatter matrix, the grid of the scatter matrix that is never
+  wider than tall, the suptitle that stays above the titles of the first
+  cells, the response curves drawn on the layout of
   the scatter matrix (the cells in a column, the legend beside it), the
   "total" row / cell that only several treatments get, the text column that
   may be taller than a single row, the legend font size the two charts share
@@ -747,6 +749,164 @@ class PlotsTest(unittest.TestCase):
         groups + ["95% prediction interval (rows of the group)"],
     )
     self.assertEqual(legend.get_title().get_text(), "Binary Covariates")
+
+  @mock.patch("matplotlib.pyplot.close")
+  @mock.patch("matplotlib.pyplot.savefig")
+  def test_cate_scatter_matrix_grid_is_never_wider_than_tall(
+      self, mock_savefig, mock_close
+  ):
+    """Fewer treatment rows than covariates: a covariate per row instead."""
+    del mock_savefig, mock_close
+    frame = self._scatter_frame()
+    frame["temperature"] = np.linspace(5.0, 30.0, len(frame))
+    frame["competitor_price"] = np.linspace(90.0, 130.0, len(frame))
+    frame["store_count"] = np.linspace(200.0, 260.0, len(frame))
+
+    def draw(d_cols, cont_cols):
+      """Draws the matrix of ``d_cols`` x ``cont_cols``.
+
+      Args:
+        d_cols: The treatment columns.
+        cont_cols: The continuous covariates.
+
+      Returns:
+        ``(rows, limits, colorbars)``: the cells as drawn, row by row from the
+        top and left to right; the returned ``axis_limits``; and the colorbar
+        labels in the order of their cells.
+      """
+      limits = plots.plot_cate_scatter_matrix(
+          frame,
+          d_cols,
+          cont_cols,
+          ["holiday"],
+          {d: f"CATE_{d} = 1.0" for d in d_cols},
+          "unused.png",
+      )["axis_limits"]
+      fig = plt.gcf()
+      self._assert_texts_inside_figure(fig)
+      cells = [ax for ax in fig.axes if ax.get_box_aspect() == 1]
+      tops = sorted(
+          {round(ax.get_position().y1, 6) for ax in cells}, reverse=True
+      )
+      rows = [
+          sorted(
+              (ax for ax in cells if round(ax.get_position().y1, 6) == top),
+              key=lambda ax: ax.get_position().x0,
+          )
+          for top in tops
+      ]
+      colorbars = [
+          self._unwrap(ax.yaxis.label.get_text())
+          for ax in self._all_axes(fig)
+          if ax.yaxis.label.get_text().startswith("Covariate:")
+      ]
+      return rows, limits, colorbars
+
+    def scales(ax):
+      return ax.get_xlim(), ax.get_ylim()
+
+    def titles(row):
+      return [self._unwrap(ax.get_title()) for ax in row]
+
+    # One treatment and three covariates would be one row of three cells: the
+    # grid is drawn as three rows of one cell, a covariate per row, and every
+    # covariate has its colorbar.
+    covariates = ["price", "temperature", "competitor_price"]
+    rows, limits, colorbars = draw(["tv_spend"], covariates)
+    self.assertEqual([len(row) for row in rows], [1, 1, 1])
+    self.assertEqual(
+        [titles(row) for row in rows],
+        [[f"Grouped by: {c}"] for c in covariates],
+    )
+    for row in rows:
+      self.assertEqual(row[0].get_xlabel(), "Treatment: tv_spend")
+    self.assertEqual(colorbars, [f"Covariate: {c}" for c in covariates])
+    # The returned scales stay keyed by (treatment, covariate).
+    self.assertEqual(set(limits), {(0, 0), (0, 1), (0, 2)})
+    for j, row in enumerate(rows):
+      self.assertEqual(limits[(0, j)], scales(row[0]))
+
+    # Two treatments and their total against three covariates: three rows of
+    # three cells, as many rows as columns, so a treatment keeps its row.  Only
+    # the covariate of the last column has a colorbar, one per row.
+    rows, limits, colorbars = draw(["tv_spend", "digital_spend"], covariates)
+    self.assertEqual([len(row) for row in rows], [3, 3, 3])
+    self.assertEqual(titles(rows[0]), [f"Grouped by: {c}" for c in covariates])
+    self.assertEqual(
+        [row[0].get_xlabel() for row in rows],
+        [
+            "Treatment: tv_spend",
+            "Treatment: digital_spend",
+            "Total Treatment (Excl. Lags)",
+        ],
+    )
+    self.assertEqual(colorbars, ["Covariate: competitor_price"] * 3)
+    self.assertEqual(limits[(1, 2)], scales(rows[1][2]))
+
+    # A fourth covariate makes the three treatment rows fewer than the
+    # columns: four rows of three cells, a covariate per row and a treatment
+    # (the total last) per column.
+    covariates.append("store_count")
+    rows, limits, colorbars = draw(["tv_spend", "digital_spend"], covariates)
+    self.assertEqual([len(row) for row in rows], [3, 3, 3, 3])
+    for row, covariate in zip(rows, covariates):
+      # The cells of the total carry no title.
+      self.assertEqual(titles(row), [f"Grouped by: {covariate}"] * 2 + [""])
+      self.assertEqual(
+          [ax.get_xlabel() for ax in row],
+          [
+              "Treatment: tv_spend",
+              "Treatment: digital_spend",
+              "Total Treatment (Excl. Lags)",
+          ],
+      )
+    self.assertEqual(colorbars, [f"Covariate: {c}" for c in covariates])
+    self.assertEqual(len(limits), 12)
+    self.assertEqual(limits[(1, 0)], scales(rows[0][1]))
+    self.assertEqual(limits[(2, 3)], scales(rows[3][2]))
+
+  def test_cate_suptitle_stays_above_the_titles_of_the_first_cells(self):
+    """The suptitle of a tall chart starts where that of a short chart does.
+
+    A chart of ten rows of cells is about ten times as tall as a chart of one
+    row.  Its suptitle keeps the distance from the top edge, in inches, of the
+    chart of one row, so it stays above the title of the first cell.
+    """
+    # pylint: disable=protected-access
+    texts = plots._cate_cell_texts(["tv_spend"], ["price"])
+    suptitle_tops_in = []
+    for n_rows in (1, 6, 10):
+      layout = plots._cate_matrix_figure(
+          n_rows,
+          1,
+          2,
+          [],
+          [],
+          "CATE Scatter Matrix: Treatment vs Incremental Effect",
+          texts,
+      )
+      fig = layout["fig"]
+      first_cell = layout["axes"][0, 0]
+      plots._style_cate_cell(
+          layout,
+          first_cell,
+          texts["x"][0],
+          texts["y"][0],
+          texts["title"][0],
+      )
+      fig.canvas.draw()
+      renderer = fig.canvas.get_renderer()
+      suptitle = fig._suptitle.get_window_extent(renderer=renderer)
+      cell_title = first_cell.title.get_window_extent(renderer=renderer)
+      self.assertGreater(suptitle.y0, cell_title.y1, n_rows)
+      suptitle_tops_in.append(fig.get_figheight() - suptitle.y1 / fig.dpi)
+      plt.close(fig)
+    # pylint: enable=protected-access
+    # One distance from the top edge, within a fiftieth of an inch, in figures
+    # of about 9, 50 and 83 inches.
+    np.testing.assert_allclose(
+        suptitle_tops_in, suptitle_tops_in[0], atol=0.02
+    )
 
   @mock.patch("matplotlib.pyplot.close")
   @mock.patch("matplotlib.pyplot.savefig")
@@ -2027,16 +2187,10 @@ class GenerateHtmlReportTest(unittest.TestCase):
       self.assertEqual(styles, ["width: 100.00%", "width: 75.00%"], treatments)
 
   def test_cate_charts_sit_in_tiles_of_one_width(self):
-    """A tile per chart: stacked for one treatment, side by side for several."""
-    for treatments, container in (
-        (["tv_spend"], '<div class="cate-tiles">'),
-        (
-            ["tv_spend", "radio_spend"],
-            '<div class="cate-tiles cate-tiles-row">',
-        ),
-    ):
+    """A tile per chart, side by side, whatever the number of treatments."""
+    for treatments in (["tv_spend"], ["tv_spend", "radio_spend"]):
       tab, html = self._cate_tab(treatments)
-      self.assertEqual(tab.count(container), 1, treatments)
+      self.assertEqual(tab.count('<div class="cate-tiles">'), 1, treatments)
       # The scatter matrix (the 400-pixel png, shown at 100%) and the response
       # curves each are the only content of a tile; no chart is left outside.
       tiles = re.findall(r'<div class="cate-tile">(.*?)</div>', tab)
@@ -2049,18 +2203,21 @@ class GenerateHtmlReportTest(unittest.TestCase):
         # A png that fails to load hides its tile, not only itself.
         self.assertIn("onerror=\"this.parentNode.style.display='none'\"", tile)
       self.assertEqual(tab.count("<img "), 2, treatments)
-    # The style sheet makes the tiles equally wide.  A tile is a block that
-    # spans the tab, border included; side by side the two tiles take equal
-    # shares of the row whatever the widths of their pngs.
+    # The style sheet puts the two tiles in a row and makes them equally wide:
+    # they take equal shares of the row, border included, whatever the widths
+    # of their pngs, and a tile is as tall as its own chart (a short chart
+    # next to a tall one does not get a frame as tall as the tall one).
     css = html[html.index("<style>") : html.index("</style>")]
-    self.assertRegex(css, r"\.cate-tile \{[^}]*box-sizing: border-box;")
-    self.assertRegex(css, r"\.cate-tile \.chart-img \{[^}]*display: block;")
-    self.assertRegex(css, r"\.cate-tiles-row \{[^}]*display: flex;")
     self.assertRegex(
         css,
-        r"\.cate-tiles-row \.cate-tile \{[^}]*flex: 1 1 0;"
-        r"[^}]*min-width: 0;",
+        r"\.cate-tiles \{[^}]*display: flex;[^}]*align-items: flex-start;",
     )
+    self.assertRegex(
+        css,
+        r"\.cate-tile \{[^}]*flex: 1 1 0;[^}]*min-width: 0;"
+        r"[^}]*box-sizing: border-box;",
+    )
+    self.assertRegex(css, r"\.cate-tile \.chart-img \{[^}]*display: block;")
 
   def test_png_width_and_cate_image_widths(self):
     """The PNG width comes from the header; missing files fall back."""

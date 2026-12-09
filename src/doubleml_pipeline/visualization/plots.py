@@ -1240,14 +1240,18 @@ def _cate_cell_geometry(n_cols, cell_texts):
   }
 
 
-# Vertical placement of the text column of a CATE chart, measured on the
-# height the cells and their margins take.  The column keeps 5% of that height
-# free at the bottom and at the top, and it stays out of the band of the
-# suptitle: the suptitle starts 2% of the height below the top edge and takes
-# about 0.7 in with the gap under it (36 pt text).  The band only matters for
-# a figure of one row; from three rows on the 5% margin is the larger one.
+# Vertical placement of the suptitle and of the text column of a CATE chart.
+# The suptitle starts `_CATE_SUPTITLE_TOP_IN` below the top edge whatever the
+# number of rows of cells, and takes about `_CATE_SUPTITLE_BAND_IN` with the
+# gap under it (36 pt text).  The distance is fixed in inches because the top
+# margin of the cells is (:func:`_cate_cell_geometry`): a distance that grew
+# with the figure height put the suptitle of a tall chart onto the titles of
+# its first row of cells.  The text column keeps 5% of the height the cells
+# and their margins take free at the bottom and at the top, and it stays out
+# of the band of the suptitle.  The band only matters for a figure of one or
+# two rows; from three rows on the 5% margin is the larger one.
 _CATE_COLUMN_MARGIN = 0.05
-_CATE_SUPTITLE_Y = 0.98
+_CATE_SUPTITLE_TOP_IN = 0.18
 _CATE_SUPTITLE_BAND_IN = 0.7
 
 
@@ -1262,10 +1266,7 @@ def _cate_text_column_margins(cells_fig_height):
     ``(bottom, top)`` in inches.
   """
   bottom = _CATE_COLUMN_MARGIN * cells_fig_height
-  top = max(
-      bottom,
-      (1.0 - _CATE_SUPTITLE_Y) * cells_fig_height + _CATE_SUPTITLE_BAND_IN,
-  )
+  top = max(bottom, _CATE_SUPTITLE_TOP_IN + _CATE_SUPTITLE_BAND_IN)
   return bottom, top
 
 
@@ -1281,23 +1282,21 @@ def _cate_matrix_figure(
 ):
   """Creates the figure of the CATE scatter matrix.
 
-  One square cell per (treatment, covariate) pair plus, with several
-  treatments, the trailing "total" row (:func:`_cate_cell_geometry`), and a
-  right-hand text column that is exactly as wide as the three monospace boxes
-  it carries (so no blank space is left at the right edge).  The monospace
-  font is first sized to fill the column and only shrunk when the three boxes
-  would not fit the figure height.  When they do not fit at the smallest font
-  either, the figure grows downwards: the cells keep their place under the
-  title and the text column runs on below them.
+  A grid of ``n_rows`` x ``n_cols`` square cells (:func:`_cate_cell_geometry`)
+  and a right-hand text column that is exactly as wide as the three monospace
+  boxes it carries (so no blank space is left at the right edge).  The
+  monospace font is first sized to fill the column and only shrunk when the
+  three boxes would not fit the figure height.  When they do not fit at the
+  smallest font either, the figure grows downwards: the cells keep their place
+  under the title and the text column runs on below them.
 
   The response curves are drawn on the same figure: one column of cells, and
   only the legend in the text column (no text lines), at the font size of
   the scatter matrix (``mono_fs``).
 
   Args:
-    n_rows: Number of cell rows (the treatments, plus 1 for the total when
-      there are several).
-    n_cols: Number of cell columns (continuous covariates, at least 1).
+    n_rows: Number of rows of the cell grid.
+    n_cols: Number of columns of the cell grid (at least 1).
     n_legend_labels: Number of entries of the "Binary Covariates" legend.
     eq_lines: Lines of the "Estimated CATE Functions" block (may be empty).
     stats_lines: Lines of the "P-value & Std Err" block (may be empty).
@@ -1377,12 +1376,13 @@ def _cate_matrix_figure(
           'hspace': hspace,
       },
   )
-  # The suptitle keeps the distance from the top edge it has without growth.
+  # The suptitle keeps its distance from the top edge in inches, also in a
+  # figure that grew for its text column.
   fig.suptitle(
       title,
       fontsize=_CATE_SUPTITLE_FS,
       wrap=True,
-      y=1.0 - (1.0 - _CATE_SUPTITLE_Y) * (cells_fig_height / fig_height),
+      y=1.0 - _CATE_SUPTITLE_TOP_IN / fig_height,
   )
 
   ax_right = fig.add_axes([
@@ -1571,7 +1571,7 @@ def _style_cate_cell(layout, ax, x_label, y_label, title):
     ax: The cell axes.
     x_label: Raw x label.
     y_label: Raw y label.
-    title: Raw cell title, or None for the "total" row.
+    title: Raw cell title, or None for a cell of the "total".
   """
   cell_in = layout['cell_in']
   ax.set_box_aspect(1)
@@ -1636,25 +1636,34 @@ def plot_cate_scatter_matrix(
 
   One square cell per (treatment, continuous covariate) pair; the dots are
   coloured by the binary-covariate combination ("Binary Covariates" legend)
-  and the background contour by the continuous covariate of the column.  With
-  several treatments a trailing "total" row follows (the summed treatments
-  against the total incremental KPI); with one treatment that row would
-  repeat the row of the treatment and is left out.  The right-hand column
-  carries the legend, the estimated CATE functions and their p-values /
-  standard errors.
+  and the background contour by the continuous covariate of the cell.  With
+  several treatments the cells of a trailing "total" follow (the summed
+  treatments against the total incremental KPI); with one treatment they
+  would repeat the cells of the treatment and are left out.  The right-hand
+  column carries the legend, the estimated CATE functions and their p-values
+  / standard errors.
+
+  The grid of cells is never wider than tall, so that the chart stays
+  readable in the half of the report tab it shares with the response curves.
+  A treatment (or the total) takes a row and a covariate a column, unless
+  that gives fewer rows than columns: the grid is then drawn the other way
+  round, a covariate per row and a treatment (or the total) per column.  The
+  colorbar of a covariate sits to the right of the last column of the grid,
+  so the grid drawn the other way round shows one for every covariate.
 
   Args:
     df_1a_consolidated: The consolidated frame.
     d_cols: Treatment columns.
-    cont_cols: Continuous CATE covariates (one column per covariate).
+    cont_cols: Continuous CATE covariates.
     bin_cols: Binary CATE covariates (one colour per combination).
     eq_str_dict: ``{treatment: readable CATE equation}``.
     out_path: Destination png path.
     cate_stats_dict: Optional ``{treatment: {"coef", "pvalue", "stderr"}}``.
 
   Returns:
-    A dict with ``axis_limits`` -- ``{(row, col): (xlim, ylim)}`` of every cell
-    (with several treatments, row ``len(d_cols)`` is the total row), the axis
+    A dict with ``axis_limits`` -- ``{(i, j): (xlim, ylim)}`` of the cell of
+    treatment ``i`` (with several treatments, ``i = len(d_cols)`` is the
+    total) and covariate ``j``, whichever way the grid is drawn; the axis
     scales the chart was saved with -- and ``legend_fontsize``, the font size
     of the "Binary Covariates" legend in points, which
     :func:`plot_cate_response_curves` takes so that its legend matches.
@@ -1662,6 +1671,9 @@ def plot_cate_scatter_matrix(
   draws_total = _draws_total(d_cols)
   n_rows = len(d_cols) + int(draws_total)
   n_cols = len(cont_cols) if cont_cols else 1
+  # Fewer treatment rows than covariate columns: the grid is drawn the other
+  # way round (see the docstring).
+  transposed = n_rows < n_cols
   patterns, unique_colors = _binary_patterns(df_1a_consolidated, bin_cols)
   cmap = plt.get_cmap('tab10')
   color_map = {val: cmap(i % 10) for i, val in enumerate(unique_colors)}
@@ -1670,18 +1682,25 @@ def plot_cate_scatter_matrix(
       eq_str_dict, cate_stats_dict, _CATE_MAX_CHARS
   )
   layout = _cate_matrix_figure(
-      n_rows,
-      n_cols,
+      n_cols if transposed else n_rows,
+      n_rows if transposed else n_cols,
       len(unique_colors),
       eq_lines,
       stats_lines,
       'CATE Scatter Matrix: Treatment vs Incremental Effect',
       _cate_cell_texts(d_cols, cont_cols),
   )
-  fig, axes = layout['fig'], layout['axes']
+  fig = layout['fig']
+  # axes[i, j] is the cell of treatment i and covariate j, whichever way the
+  # grid is drawn.
+  axes = layout['axes'].T if transposed else layout['axes']
   n = len(df_1a_consolidated)
 
-  def _contour(ax, x_data, y_data, cont_col, is_last_col):
+  def _in_last_drawn_column(i, j):
+    """Whether the cell of treatment ``i`` and covariate ``j`` is rightmost."""
+    return i == n_rows - 1 if transposed else j == n_cols - 1
+
+  def _contour(ax, x_data, y_data, cont_col, with_colorbar):
     if not cont_cols:
       return
     if len(np.unique(x_data)) <= 2 or len(np.unique(y_data)) <= 2:
@@ -1693,7 +1712,7 @@ def plot_cate_scatter_matrix(
       contour = ax.tricontourf(
           x_j, y_j, z_data, levels=20, cmap='coolwarm', alpha=0.4
       )
-      if is_last_col:
+      if with_colorbar:
         cax = ax.inset_axes([1.04, 0.0, 0.05, 1.0])
         cbar = fig.colorbar(contour, cax=cax)
         # Wrapped to the cell height like the y labels, so a long covariate
@@ -1727,7 +1746,7 @@ def plot_cate_scatter_matrix(
     y_data = df_1a_consolidated[kpi_col].values
     for j, cont_col in enumerate(cont_cols or ['dummy']):
       ax = axes[i, j]
-      _contour(ax, x_data, y_data, cont_col, j == n_cols - 1)
+      _contour(ax, x_data, y_data, cont_col, _in_last_drawn_column(i, j))
       _dots(ax, x_data, y_data, with_label=(i == 0 and j == 0))
       _style_cate_cell(
           layout,
@@ -1750,7 +1769,13 @@ def plot_cate_scatter_matrix(
     total_kpi = df_1a_consolidated['total_estimated_incremental_KPI'].values
     for j, cont_col in enumerate(cont_cols or ['dummy']):
       ax = axes[-1, j]
-      _contour(ax, total_input, total_kpi, cont_col, j == n_cols - 1)
+      _contour(
+          ax,
+          total_input,
+          total_kpi,
+          cont_col,
+          _in_last_drawn_column(n_rows - 1, j),
+      )
       _dots(ax, total_input, total_kpi, with_label=False)
       _style_cate_cell(
           layout,

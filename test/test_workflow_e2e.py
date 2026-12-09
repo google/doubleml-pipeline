@@ -791,9 +791,8 @@ class LinearFallbackEndToEndTest(unittest.TestCase):
       )
       self.assertIn("_timeseries_incremental_effect_before_after.png", html)
       self.assertIn("_timeseries_roi_before_after.png", html)
-      # 004_cate: the response-curve chart sits under the scatter matrix (one
-      # treatment: the two tiles are not put in a row), and its legend takes
-      # the font size of the scatter matrix's legend.
+      # 004_cate: the response-curve chart sits next to the scatter matrix, and
+      # its legend takes the font size of the scatter matrix's legend.
       self.assertIn("cate_response_curves.png", html)
       self.assertIn('<div class="cate-tiles">', html)
       self.assertEqual(len(cate_matrices), 1)

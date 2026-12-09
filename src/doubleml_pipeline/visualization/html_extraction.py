@@ -1192,14 +1192,14 @@ def generate_html_report(output_dir: str) -> str | None:
         select {{ font-size: 16px; padding: 5px; margin-right: 10px; border: 1px solid #2e7d32; color: #2e7d32; border-radius: 4px; }}
         .chart-img {{ max-width: 100%; height: auto; margin-top: 15px; cursor: zoom-in; border: 1px solid #e8f5e9; border-radius: 4px; transition: transform 0.2s; }}
         .chart-img:hover {{ box-shadow: 0 4px 8px rgba(0,0,0,0.1); }}
-        /* 004_cate: the two charts sit in tiles of one width, one under the
-           other or, with several treatments, side by side (half of the tab
-           each).  A tile shows its png at the scale common to both charts. */
-        .cate-tile {{ box-sizing: border-box; margin-top: 15px;
+        /* 004_cate: the two charts sit side by side in tiles of one width,
+           half of the tab each, and a tile is as tall as its own chart.  A
+           tile shows its png at the scale common to both charts. */
+        .cate-tiles {{ display: flex; gap: 15px; align-items: flex-start; }}
+        .cate-tile {{ flex: 1 1 0; min-width: 0; box-sizing: border-box;
+                      margin-top: 15px;
                       border: 1px solid #e8f5e9; border-radius: 4px; }}
         .cate-tile .chart-img {{ display: block; margin-top: 0; border: none; }}
-        .cate-tiles-row {{ display: flex; gap: 15px; }}
-        .cate-tiles-row .cate-tile {{ flex: 1 1 0; min-width: 0; }}
 
         .modal {{ display: none; position: fixed; z-index: 1000; left: 0; top: 0; width: 100%; height: 100%; background-color: rgba(0,0,0,0.8); }}
         .modal-content {{ margin: auto; display: block; max-width: 90%; max-height: 90%; margin-top: 2%; }}
@@ -1327,21 +1327,19 @@ def generate_html_report(output_dir: str) -> str | None:
     </div>
 """
 
-  # The two CATE charts sit in tiles of one width: one under the other with a
-  # single treatment, side by side with several (both charts are then tall,
-  # with one row of cells per treatment and one for the total).  The charts are
-  # drawn with cells of one size; each tile shows its png at one common scale
-  # so their cells and fonts match on screen (the widest png fills its tile,
-  # the other takes a proportional share).
+  # The two CATE charts sit side by side in tiles of one width, the scatter
+  # matrix to the left of the response curves, whatever the number of
+  # treatments: the cell grid of either chart is at least as tall as wide
+  # (`plots.plot_cate_scatter_matrix`), so each fits half of the tab.  The
+  # charts are drawn with cells of one size; each tile shows its png at one
+  # common scale so their cells and fonts match on screen (the widest png
+  # fills its tile, the other takes a proportional share).
   cate_rel_paths = [
       "step4_consolidated_results/graph/004_cate/cate_scatter_matrix.png",
       "step4_consolidated_results/graph/004_cate/cate_response_curves.png",
   ]
   cate_styles = _cate_image_widths(
       [os.path.join(output_dir, p) for p in cate_rel_paths]
-  )
-  cate_tiles_class = (
-      "cate-tiles cate-tiles-row" if len(treatment_cols) > 1 else "cate-tiles"
   )
   cate_tiles_html = "\n".join(
       '            <div class="cate-tile">'
@@ -1353,7 +1351,7 @@ def generate_html_report(output_dir: str) -> str | None:
   html += f"""
     <div id="tab_004_cate" class="tab-content">
         <h3>CATE Estimation</h3>
-        <div class="{cate_tiles_class}">
+        <div class="cate-tiles">
 {cate_tiles_html}
         </div>
     </div>
