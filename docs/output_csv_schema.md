@@ -80,7 +80,8 @@ sensitivity analysis. All CSV outputs are organized under the configured
             ├── <prefix>_timeseries_spend_before_after.png                # Both optimizers: purple spend before / dark green after
             ├── <prefix>_timeseries_incremental_effect_before_after.png   # Both optimizers: red incremental effect before / blue after
             ├── <prefix>_timeseries_roi_before_after.png                  # Both optimizers: red ROI per date before / blue after
-            ├── <prefix>_original_vs_optimal_treatment.png  # Saturation optimizer: purple original vs green optimal treatment
+            ├── <prefix>_timeseries_incremental_gross_profit_before_after.png  # Both optimizers, only with opt_gross_margin: red before / blue after
+            ├── <prefix>_original_vs_optimal_treatment.png  # Saturation optimizer: purple original vs green optimal treatment (in the unit of the treatment)
             └── <prefix>_<outcome>.png           # Both optimizers: red original KPI vs blue projected total KPI under the optimized spend
 ```
 
@@ -687,7 +688,7 @@ their linear references),
 * **Path**:
   - `step4_consolidated_results/graph/007_optimization/optimization_metrics.csv` (when `treatment_types[d_col] == "spend"`)
   - `step4_consolidated_results/roi_output/<treatment_name>/007_optimization/optimization_metrics.csv` (when separate spend mapping is used)
-* **Generated when**: `optimize=True`, `simple_optimization=True`, and single treatment modeled.
+* **Generated when**: `optimize=True`, `simple_optimization=True` (or the Phase 4 linear fallback), and single treatment modeled.
 * **Description**: Budget optimization simulation based on cutting spending on
   observations with ROI below a user-defined threshold (`threshold_roi`) and
   reallocating the saved capital to alternative marketing channels.
@@ -706,6 +707,16 @@ their linear references),
 | `reduction_of_cost_of_treatment` | `float64` | `120000.0` | Total cost savings: $\text{total\_cost} - \text{optimized\_total\_cost}$. |
 | `total_cost_of_other_cost_variables` | `float64` | `1200000.0` | Baseline expenditure across the specified alternative cost channels. |
 | `increase_pct_of_total_cost_of_other_cost_variables` | `float64` | `0.10` | Fractional budget increase achievable in other cost variables: $\frac{\text{reduction\_cost}}{\text{other\_cost}}$. |
+| `treatment_type` | `string` | `percentage` | `spend`, `impressions`, `price` or `percentage`. |
+| `threshold_roi_min`, `threshold_roi_max` | `float64` | `1.0` | Smallest / largest threshold of the rows aggregated by this row. `threshold_roi` is their median; the three are equal unless `opt_threshold_roi` or `opt_gross_margin` is a column. |
+| `threshold_roi_source` | `string` | `opt_gross_margin` | Where the threshold comes from: `opt_threshold_roi`, `opt_gross_margin` or `default` (neither was given: `1.0`). |
+| `threshold_roi_column` | `string` | `roi_floor` | The column `opt_threshold_roi` names; empty for a number, and when the threshold comes from a margin or is the default. |
+| `threshold_roi_formula` | `string` | `(1 - m) / m` | The formula that turned the gross margin `m` into the threshold: `1 / m` for `spend` / `impressions`, `(1 - m) / m` for `price` / `percentage`; empty without a margin. |
+| `gross_margin`, `gross_margin_min`, `gross_margin_max` | `float64` | `0.4` | The gross margin `m` of the rows aggregated by this row (median, smallest, largest); empty without `opt_gross_margin`. |
+| `gross_margin_column` | `string` | `margin` | The column `opt_gross_margin` names; empty for a number or without a margin. |
+| `implied_gross_margin` | `float64` | `0.5` | Without `opt_gross_margin`, for reference: the gross margin at which `threshold_roi` is the break-even point (`1 / r` for `spend` / `impressions`, empty when `r < 1`; `1 / (1 + r)` for `price` / `percentage`). Empty with a margin. |
+| `incremental_gross_profit_<treatment>` | `float64` | `28000.0` | Only with `opt_gross_margin`: incremental gross profit of the actual plan, `m × incremental KPI − cost` (`spend` / `impressions`) or `m × incremental KPI − (1 − m) × cost` (`price` / `percentage`), summed over the rows of this row. |
+| `optimized_incremental_gross_profit_<treatment>` | `float64` | `41000.0` | Only with `opt_gross_margin`: the same under the optimized plan. |
 
 #### `optimization_metrics.csv` (saturation variant)
 
@@ -720,11 +731,14 @@ their linear references),
   geo × item cell) and, when `opt_threshold_roi > 0`, the ROI cap `T_t^r` (the
   largest spend at which the quantity named by `threshold_roi_type` is still
   at least the threshold).
-  Under `budget_mode = "fixed"` the budget is
-  `K = (1 + budget_increment) * observed total` (with `budget_reallocate=false`
-  the budget of excluded units is truncated instead of redistributed); under
-  `budget_mode = "roi_target"` every unit is set to its ROI cap and `K` is an
-  output. `threshold_roi < 0` is rejected at initialization.
+  Under `budget_mode = "fixed"` the budget (column `budget`) is
+  `(1 + budget_increment) * observed total` (with `budget_reallocate=false`
+  the solver gets it without the spend of the units with a non-positive
+  effect and, under `threshold_roi_type = "average"`, what the ROI cap cuts
+  is not redistributed); under
+  `budget_mode = "roi_target"` there is no budget: every unit is set to its
+  ROI cap and the cost of the result is in `allocated_cost`.
+  `threshold_roi < 0` is rejected at initialization.
 
 Carries every column from the table above, plus:
 
@@ -746,16 +760,29 @@ Carries every column from the table above, plus:
 | `reallocate_within` | `string` | `all` | Scope of the KKT problem: `all` (one problem over every allocation unit; spend moves across days, geos and items) or `date` (one problem per date with the per-date budget; no cross-day movement). |
 | `cap_quantile` | `float64` | `1.0` | `q` of the support cap $\bar T_t = \max(Q_q(\text{cell}_t), T_t^{\text{actual}})$, with $Q_q$ the `q`-quantile of the positive actual treatment within the geo × item cell; `1.0` = cell maximum. |
 | `assumptions` | `string` | `no_carryover` | Modelling premise of the allocation: the response of a row depends on that row's spend only (no carryover / adstock). |
-| `K` | `float64` | `550000.0` | Budget constraint of the units aggregated by this row (`fixed` mode); empty under `roi_target`. |
-| `K_out` | `float64` | `548000.0` | Allocated total $\sum_t T_t^*$ over the units of this row (under `roi_target` this is the resulting budget). |
-| `unspent_budget` | `float64` | `2000.0` | `K - K_out` over the units of this row (positive when caps bind; a geo / item row may be negative when budget was moved *into* it); empty under `roi_target`. |
-| `marginal_roi_at_optimum` | `float64` | `1.27` | $\mu^*$ of the KKT solve — the common marginal ROI of every interior unit (a property of the whole problem); under `reallocate_within = date` the median of the per-date $\mu_d^*$; empty under `roi_target`. |
-| `marginal_roi_at_optimum_min` | `float64` | `1.27` | Smallest per-date $\mu_d^*$ (equal to `marginal_roi_at_optimum` under `reallocate_within = all`); empty under `roi_target`. |
-| `marginal_roi_at_optimum_max` | `float64` | `1.27` | Largest per-date $\mu_d^*$ (equal to `marginal_roi_at_optimum` under `reallocate_within = all`); empty under `roi_target`. |
+| `budget` | `float64` | `550000.0` | The budget of the units aggregated by this row (`fixed` mode): `(1 + budget_increment)` × their actual cost. Empty under `roi_target`. |
+| `allocated_cost` | `float64` | `548000.0` | The cost of the optimized allocation, summed over the units of this row (for `spend`: $\sum_t T_t^*$). Under `roi_target`, which has no budget, this is the result. |
+| `unspent_budget` | `float64` | `2000.0` | `budget - allocated_cost` over the units of this row (positive when caps bind; a geo / item row may be negative when budget was moved *into* it); empty under `roi_target`. |
+| `marginal_roi_at_optimum` | `float64` | `1.27` | The smallest marginal ROI among the funded units of the KKT solve: what the last unit of cost earns on the unit where it earns least. A unit is funded when its optimized treatment is above one billionth of its support cap `T_bar_t`; a smaller treatment is numerical noise. When the budget binds under `average` (or with one threshold for all units) it is the marginal ROI that the funded units below their caps share, $\mu^*$; when a unit sits on its `marginal` ROI cap it is the threshold of that unit. A property of the whole problem; under `reallocate_within = date` the median of the per-date values; empty under `roi_target`. |
+| `marginal_roi_at_optimum_min` | `float64` | `1.27` | Smallest per-date value (equal to `marginal_roi_at_optimum` under `reallocate_within = all`); empty under `roi_target`. |
+| `marginal_roi_at_optimum_max` | `float64` | `1.27` | Largest per-date value (equal to `marginal_roi_at_optimum` under `reallocate_within = all`); empty under `roi_target`. |
 | `n_units` | `int64` | `365` | Units aggregated by this row. |
 | `n_units_excluded_negative_roi` | `int64` | `3` | Units with $\theta_t \leq 0$ (or whose marginal ROI at zero is below the threshold) that were set to `0`. |
 | `n_units_capped_by_roi` | `int64` | `12` | Units whose allocation is bound by the ROI cap $T_t^r$ (`threshold_roi > 0`). |
 | `n_units_at_support_cap` | `int64` | `40` | Units whose allocation sits on the support cap $\bar T_t$ (`theta_t > 0`). |
+| `treatment_type` | `string` | `percentage` | `spend`, `impressions`, `price` or `percentage`. |
+| `cost_function` | `string` | `sales_coupled` | How the treatment becomes money (`optimization.COST_FUNCTIONS`): `treatment` (`spend`: the treatment is the money), `fixed_unit_cost` (the unit cost of the row times the treatment) or `sales_coupled` (a discount on all sales: sales under the treatment × `d / (1 − d)`). Selected by the pipeline from the treatment type and the cost column. |
+| `n_rows_fixed_zero_treatment` | `int64` | `52` | Rows of the optimization scope kept **without** treatment: with a cost function other than `treatment`, a row whose actual treatment is `0` (or negative) is not an allocation unit, because the data do not say what a treatment there would cost. `0` for `spend`. |
+| `n_rows_fixed_no_cost` | `int64` | `0` | Rows of the optimization scope kept at their actual treatment because the data give no cost for it (treatment `> 0` with a cost of `0`, an invalid benchmark price, or a discount of 99.9 % or more). `0` for `spend`. |
+| `cost_column` | `string` | `discount_cost` | The cost column (`treatment_spend_cols`). |
+| `n_rows_cost_formula_checked`, `n_rows_cost_formula_match` | `int64` | `804`, `804` | `percentage` only: the rows on which the cost column was compared with `sales_col × d / (1 − d)` and the rows on which the two agree. `sales_coupled` needs all of them; otherwise `fixed_unit_cost`. Empty for the other types. |
+
+The saturation variant also carries the threshold and gross-margin columns of
+the simple variant (`threshold_roi_min` … `implied_gross_margin`, and with
+`opt_gross_margin` the two gross-profit columns). With a cost function other
+than `treatment`, `budget`, `allocated_cost` and `unspent_budget` are in money
+(the cost of the allocation units), and the `optimized_*` cost columns hold
+the cost of the optimized treatment.
 
 > [!IMPORTANT]
 > `alpha_hat_min` and `alpha_hat_max` are **equal** to `alpha_hat` in the common
@@ -797,3 +824,8 @@ Carries every column from the table above, plus:
 | `spend_after` | `float64` | `380000.0` | Optimized spend (simple optimizer: spend of the rows kept; saturation optimizer: `optimized_<treatment>_spend`). |
 | `incremental_kpi_after` | `float64` | `590000.0` | Incremental KPI under the optimized spend (simple optimizer: the KPI of the rows kept; saturation optimizer: `optimized_incremental_KPI_<treatment>`). |
 | `roi_after` | `float64` | `1.55` | `incremental_kpi_after / spend_after` (`0` when the spend is `0`). |
+| `treatment_aggregation` | `string` | `sales_weighted_mean` | Non-spend treatments only (empty for `spend`): how the two treatment columns aggregate the rows — `sum` for `impressions`, `sales_weighted_mean` for `percentage` / `price` (the mean with the actual sales as weights; a rate or a price gap does not add up). |
+| `treatment_before` | `float64` | `0.18` | Non-spend treatments only: the actual treatment in its own unit. |
+| `treatment_after` | `float64` | `0.11` | Non-spend treatments only: the optimized treatment (simple optimizer: `0` on the rows cut). |
+| `incremental_gross_profit_before` | `float64` | `28000.0` | Only with `opt_gross_margin` (empty otherwise): incremental gross profit of the actual plan. |
+| `incremental_gross_profit_after` | `float64` | `41000.0` | Only with `opt_gross_margin`: incremental gross profit of the optimized plan. |

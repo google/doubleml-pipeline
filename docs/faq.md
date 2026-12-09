@@ -74,6 +74,29 @@ performed for a single treatment**: with several treatments the pipeline warns
 optimizer. The recommended pattern is one orchestrator (and `output_dir`) per
 treatment.
 
+### Can a discount, an impression count or a price be optimized like spend?
+
+Yes. A `percentage`, `impressions` or `price` treatment with a saturation
+family runs the saturation-aware optimizer, as a `spend` treatment does
+(earlier versions forced the simple optimizer for them). The optimizer counts
+money, so it first turns the treatment into its cost: the unit cost of the row
+times the treatment or — for a discount on all sales — the cost that follows
+the sales the discount itself moves. A row without treatment stays without.
+See [Optimizing a non-spend
+treatment](advanced.md#optimizing-a-non-spend-treatment). Pass
+`simple_optimization=True` to keep the simple optimizer.
+
+### Should I give `opt_threshold_roi` or `opt_gross_margin`?
+
+Give the gross margin when the question is "which allocation earns the most
+gross profit?": the pipeline derives the break-even threshold from it and,
+unless you say otherwise, lets the threshold bound the marginal ROI, which
+maximizes the incremental gross profit. Give the threshold directly when you
+have a hurdle rate that is not a margin. Never both. Each of the two can be
+one number for all rows or the name of a column with one value per row (a
+margin per product, a hurdle rate per region). See [Gross
+margin](advanced.md#gross-margin-opt_gross_margin).
+
 ## Errors
 
 ### `ValueError: The input DataFrame index has N duplicated label(s) ...`
@@ -103,10 +126,29 @@ one the budget allocation is a linear program with a corner solution. Either
 add `saturation_config={"saturation": {"family": "tanh"}}` or keep
 `simple_optimization=True`.
 
-### `ValueError: Treatment column '...' is marked as 'percentage', but contains values outside [0.0, 1.0]`
+### `ValueError: Treatment column '...' is marked as 'percentage', but contains values below 0 or of 1 (100%) or more`
 
-A `percentage` treatment must be a share between 0 and 1 (a 15% discount is
-`0.15`, not `15`). A `percentage` treatment also requires `sales_col`.
+A `percentage` treatment is a rate with `0 ≤ rate < 1` (a 15% discount is
+`0.15`, not `15`). A rate of 1 gives the whole price away: the sales after the
+discount are 0 and its cost `sales × rate / (1 − rate)` is undefined. A
+`percentage` treatment also requires `sales_col`.
+
+### `ValueError: opt_threshold_roi and opt_gross_margin were both given`
+
+The ROI threshold is derived from the gross margin (`1 / m` for spend and
+impressions, `(1 - m) / m` for a price or a percentage discount), so two
+sources for one number are ambiguous. Remove one of the two arguments.
+
+### `ValueError` about `opt_gross_margin` or `opt_threshold_roi`
+
+The margin must be one number greater than 0 and less than 1 (`0.4` for a
+gross margin of 40%), or the name of a column whose every row holds one. The
+threshold must be one number that is 0 or more (`2.5`), or the name of a
+column whose every row holds a threshold greater than 0. Any other value is
+an error for every treatment type and `budget_mode`. For a column the message
+counts the rows without a valid value, for example `opt_gross_margin =
+'margin': 3 of 520 row(s) hold no gross margin greater than 0 and less than 1
+(missing, not numeric or out of range). Every row needs one.`
 
 ### `TRefMismatchError` at the start of Phase 1
 
@@ -117,14 +159,6 @@ that the treatment column was modified between the phases — for example by a
 scaler change — and is not expected in normal use.
 
 ## Warnings
-
-### "simple_optimization is forced to True because the saturation-aware optimizer is only implemented for treatment_type='spend'"
-
-You enabled a saturation family for a `percentage`, `impressions` or `price`
-treatment. Phases 0–3 still use the saturation curve; only the Phase 4
-optimizer is the simple one, because the saturation-aware allocator budgets the
-treatment column directly and that is only money when the treatment *is* spend.
-Nothing to fix unless you expected the detailed optimizer.
 
 ### "Treatment column '...' has values in [0.0, 1.0] and name containing discount/pct/rate, but is set to 'spend'"
 

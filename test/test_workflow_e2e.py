@@ -24,8 +24,9 @@
   Phase 4 saturation-aware optimizer both run and emit their artifacts,
   including under ``population_median_normalize_cols`` with widely varying geo
   populations.
-* Non-spend treatments (``percentage`` / ``impressions`` / ``price``) never
-  reach the saturation-aware optimizer.
+* Non-spend treatments (``percentage`` / ``impressions`` / ``price``) run the
+  saturation-aware optimizer with a cost function: the unit cost of every
+  row, or the sales-coupled cost of a discount on all sales.
 * The Phase 4 linear fallback when Phase 0 decides "linear".
 * The ``geo=6, daily, no item_col`` cell-level split case.
 * ``optimization.threshold_roi_type = "marginal"`` reaches the saturation-aware
@@ -742,7 +743,6 @@ class LinearFallbackEndToEndTest(unittest.TestCase):
       self.assertIn("<strong>Decision:</strong> linear <br>", html)
       self.assertIsNone(metadata["simple_optimization_requested"])
       self.assertFalse(metadata["simple_optimization_derived"])
-      self.assertFalse(metadata["simple_optimization_forced"])
       # The four CATE settings share one row, right above `Selected family`.
       self.assertIn(
           "<strong>CATE Structure:</strong> auto_additive,"
@@ -900,17 +900,21 @@ class LinearFallbackEndToEndTest(unittest.TestCase):
       self.assertIn('const sensSelectedFamily = {"spend": null};', html)
 
 
-def _make_percentage_panel(n_geo=5, n_periods=26, seed=0):
+def _make_percentage_panel(n_geo=5, n_periods=26, seed=0, cost="coupon"):
   """Builds a geo/week panel whose treatment is a discount *rate*.
 
   `discount` lives in [0, 0.4] so it passes the `percentage` validation, and
-  `discount_amount` is the monetary cost implied by that rate. Sales respond
-  concavely to the rate, giving Phase 0 a real signal.
+  `discount_amount` is the monetary cost of that rate. Sales respond concavely
+  to the rate, giving Phase 0 a real signal.  Every seventh week of a geo has
+  no discount.
 
   Args:
     n_geo: Number of geos; each is assigned to one of two items.
     n_periods: Number of weekly periods starting at 2022-01-03.
     seed: Seed for the random number generator.
+    cost: `"coupon"`: `discount_amount = discount * sales` (not a discount on
+      all sales); `"all_sales"`: `discount_amount = sales * d / (1 - d)`, the
+      money a discount at the rate `d` on all sales gives away.
 
   Returns:
     A DataFrame with date, geo, item, discount, discount_amount, X1, X2, sales
@@ -921,8 +925,10 @@ def _make_percentage_panel(n_geo=5, n_periods=26, seed=0):
   dates = pd.date_range("2022-01-03", periods=n_periods, freq="W")
   for g in range(n_geo):
     base = rng.uniform(50, 150)
-    for d in dates:
+    for week, d in enumerate(dates):
       discount = float(rng.uniform(0.01, 0.4))
+      if week % 7 == 3:
+        discount = 0.0
       x1 = float(rng.normal())
       x2 = float(rng.normal())
       sales = (
@@ -932,13 +938,17 @@ def _make_percentage_panel(n_geo=5, n_periods=26, seed=0):
           - 1.5 * x2
           + rng.normal(0, 2.0)
       )
+      if cost == "all_sales":
+        amount = sales * discount / (1.0 - discount)
+      else:
+        amount = discount * sales
       rows.append({
           "date": d,
           "geo": f"G{g}",
           "item": f"I{g % 2}",
           "discount": discount,
           # Monetary cost of the promotion for this row.
-          "discount_amount": discount * sales,
+          "discount_amount": amount,
           "X1": x1,
           "X2": x2,
           "sales": sales,
@@ -947,15 +957,14 @@ def _make_percentage_panel(n_geo=5, n_periods=26, seed=0):
   return pd.DataFrame(rows)
 
 
-class NonSpendFallsBackToSimpleOptimizerTest(unittest.TestCase):
-  """`treatment_types != "spend"` must route to the simple optimizer.
+class NonSpendSaturationOptimizerTest(unittest.TestCase):
+  """`treatment_types != "spend"` runs the saturation-aware optimizer too.
 
-  The saturation-aware allocator budgets the treatment column directly, which
-  is only meaningful when the treatment *is* the money (``g(T) = T``).  For
-  ``"percentage"``, ``"impressions"`` and ``"price"`` the orchestrator
-  therefore forces ``simple_optimization=True`` at construction (with a
-  warning) and Phase 4 runs :func:`doubleml_pipeline.optimization.optimize`,
-  even though Phases 0-3 still run the saturation model.
+  The optimizer counts money.  For ``"percentage"``, ``"impressions"`` and
+  ``"price"`` a cost function turns the treatment into its cost
+  (``optimization.COST_FUNCTIONS``; the orchestrator selects it from the
+  treatment type and the cost column), and a row without treatment keeps
+  none.  No treatment type forces the simple optimizer.
   """
 
   def _make_orchestrator(self, out_dir, **overrides):
@@ -998,49 +1007,74 @@ class NonSpendFallsBackToSimpleOptimizerTest(unittest.TestCase):
                 "n_seeds": 1,
                 "k_folds": 2,
                 "refine": "none",
+                # As in SaturationEndToEndTest: the tiny T-basis makes Diag1
+                # fire, so this fallback keeps the family (alpha = 0.5) and
+                # Phase 4 always runs the saturation-aware optimizer.
+                "fallback_half_saturation_T": 0.5,
             },
         },
     )
     kwargs.update(overrides)
     return workflow.CausalWorkflowOrchestrator(**kwargs)
 
-  def test_simple_optimization_is_forced_true_for_non_spend(self):
-    """A non-spend treatment forces simple_optimization=True at init."""
+  def _run(self, orch, df):
+    """Runs the pipeline; returns the frame, the total metrics, the metadata."""
+    scaler = scalers.CausalDataScaler(
+        median_normalize_cols=["discount"],
+        standardize_cols=["X1", "X2", "sales"],
+        population_col="population",
+    )
+    with warnings.catch_warnings():
+      warnings.simplefilter("ignore")
+      orch.run_full_pipeline(df=df, scaler=scaler, top_n=1, n_reps=1)
+    out_dir = orch.output_dir
+    with open(helpers.find(out_dir, "summary_alpha_selection.json")) as fh:
+      summary = json.load(fh)
+    # The saturation family was kept (through the fallback), so Phase 4 ran
+    # the saturation-aware optimizer.
+    self.assertEqual(summary["selected_family"], "power")
+    metrics = pd.read_csv(helpers.find(out_dir, "optimization_metrics.csv"))
+    out = pd.read_csv(helpers.find(out_dir, "consolidated_1a_full_df.csv"))
+    with open(os.path.join(out_dir, "metadata.json")) as fh:
+      metadata = json.load(fh)
+    total = metrics[
+        (metrics["target_geo"] == "all") & (metrics["target_item"] == "all")
+    ].iloc[0]
+    return out, total, metadata
+
+  def test_non_spend_keeps_the_saturation_optimizer(self):
+    """A non-spend treatment does not force simple_optimization=True."""
     with tempfile.TemporaryDirectory() as out_dir:
-      # Derived (family set -> would be False) ...
+      # Derived from the saturation family: False, without a warning.
       with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
         orch = self._make_orchestrator(out_dir)
-      self.assertTrue(orch.simple_optimization)
-      messages = [str(w.message) for w in caught]
-      self.assertTrue(
-          any("simple_optimization is forced to True" in m for m in messages),
-          messages,
-      )
-      # ... and explicit False are both overridden.
-      with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
-        orch_false = self._make_orchestrator(
-            out_dir, simple_optimization=False
-        )
-      self.assertTrue(orch_false.simple_optimization)
-      self.assertTrue(
-          any(
-              "simple_optimization is forced to True" in str(w.message)
-              for w in caught
-          )
-      )
-      # Explicit True is simply accepted -- without the "explicit True with a
-      # saturation family" warning, which only concerns spend treatments.
-      with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
-        orch_true = self._make_orchestrator(out_dir, simple_optimization=True)
-      self.assertTrue(orch_true.simple_optimization)
+      self.assertFalse(orch.simple_optimization)
       self.assertFalse(
           [w for w in caught if "simple_optimization" in str(w.message)],
           [str(w.message) for w in caught],
       )
-      # Without a saturation family nothing needs forcing and nothing warns.
+      # A discount is judged by the return of its last unit and has no budget
+      # to move between rows: roi_target / marginal unless the caller says
+      # otherwise.
+      self.assertEqual(orch.budget_mode, "roi_target")
+      self.assertEqual(orch.threshold_roi_type, "marginal")
+      self.assertFalse(orch.budget_mode_given)
+      self.assertFalse(orch.threshold_roi_type_given)
+      self.assertEqual(orch.opt_threshold_roi, workflow.DEFAULT_THRESHOLD_ROI)
+      # Explicit True is accepted, with the warning that Phase 0 still runs.
+      with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        orch_true = self._make_orchestrator(out_dir, simple_optimization=True)
+      self.assertTrue(orch_true.simple_optimization)
+      self.assertTrue(
+          any(
+              "simple_optimization=True was passed explicitly" in str(w.message)
+              for w in caught
+          ),
+          [str(w.message) for w in caught],
+      )
+      # Without a saturation family the simple optimizer is the only one.
       with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
         orch_linear = self._make_orchestrator(out_dir, saturation_config=None)
@@ -1049,48 +1083,139 @@ class NonSpendFallsBackToSimpleOptimizerTest(unittest.TestCase):
           [w for w in caught if "simple_optimization" in str(w.message)]
       )
 
-  def test_percentage_uses_simple_optimizer(self):
-    """A percentage treatment with a saturation family uses the simple path."""
+  def test_coupon_cost_uses_the_unit_cost_of_every_row(self):
+    """A cost column that is not a discount on all sales: `fixed_unit_cost`."""
     with tempfile.TemporaryDirectory() as out_dir:
       df = _make_percentage_panel()
-      scaler = scalers.CausalDataScaler(
-          median_normalize_cols=["discount"],
-          standardize_cols=["X1", "X2", "sales"],
-          population_col="population",
+      orch = self._make_orchestrator(out_dir)
+      out, total, metadata = self._run(orch, df)
+
+    self.assertEqual(total["treatment_type"], "percentage")
+    self.assertEqual(total["cost_function"], "fixed_unit_cost")
+    self.assertEqual(total["cost_column"], "discount_amount")
+    # The check of the cost column against sales * d / (1 - d): every row
+    # with a discount fails it, only the rows without a discount (and without
+    # a cost) match.
+    n_zero = int((df["discount"] == 0).sum())
+    self.assertGreater(n_zero, 0)
+    self.assertEqual(int(total["n_rows_cost_formula_checked"]), len(df))
+    self.assertEqual(int(total["n_rows_cost_formula_match"]), n_zero)
+    # The defaults of a percentage treatment and of the threshold.
+    self.assertEqual(total["budget_mode"], "roi_target")
+    self.assertEqual(total["threshold_roi_type"], "marginal")
+    self.assertEqual(total["threshold_roi"], 1.0)
+    self.assertEqual(total["threshold_roi_source"], "default")
+    self.assertTrue(pd.isna(total["gross_margin"]))
+    self.assertAlmostEqual(total["implied_gross_margin"], 0.5)
+    self.assertTrue(pd.isna(total["budget"]))
+    # A row without a discount stays without; the others cost their unit
+    # cost times the optimized discount.
+    out = out.sort_values(["geo", "date"]).reset_index(drop=True)
+    df = df.sort_values(["geo", "date"]).reset_index(drop=True)
+    np.testing.assert_allclose(out["discount"], df["discount"])
+    zero = (df["discount"] == 0).to_numpy()
+    self.assertEqual(int(total["n_rows_fixed_zero_treatment"]), n_zero)
+    self.assertEqual(int(total["n_units"]), len(df) - n_zero)
+    np.testing.assert_array_equal(out["optimized_discount"][zero], 0.0)
+    unit_cost = (df["discount_amount"] / df["discount"])[~zero]
+    np.testing.assert_allclose(
+        out["optimized_discount_spend"][~zero],
+        unit_cost * out["optimized_discount"][~zero],
+    )
+    cell_max = df.groupby(["geo", "item"])["discount"].transform("max")
+    self.assertTrue((out["optimized_discount"] <= cell_max + 1e-12).all())
+    self.assertNotIn("incremental_gross_profit_discount", out.columns)
+    # metadata.json: the simple optimizer was not used, the two settings are
+    # the defaults of the treatment type, the threshold is recorded per
+    # treatment, and Phase 4 records the cost function and why.
+    self.assertFalse(metadata["simple_optimization"])
+    self.assertNotIn("simple_optimization_forced", metadata)
+    self.assertFalse(metadata["budget_mode_given"])
+    self.assertFalse(metadata["threshold_roi_type_given"])
+    self.assertEqual(metadata["opt_threshold_roi_source"], "default")
+    self.assertEqual(
+        metadata["opt_threshold_roi_by_treatment"], {"discount": 1.0}
+    )
+    self.assertIsNone(metadata["opt_gross_margin"])
+    phase4 = metadata["phase4_optimization"]["discount"]
+    self.assertEqual(phase4["phase4_optimization"], "saturation")
+    self.assertEqual(phase4["treatment_type"], "percentage")
+    self.assertEqual(phase4["cost_function"], "fixed_unit_cost")
+    self.assertIn("sales_col * d / (1 - d)", phase4["cost_function_reason"])
+
+  def test_discount_on_all_sales_uses_the_sales_coupled_cost(self):
+    """`cost = sales * d / (1 - d)` on every row, with a gross margin."""
+    with tempfile.TemporaryDirectory() as out_dir:
+      df = _make_percentage_panel(cost="all_sales")
+      orch = self._make_orchestrator(
+          out_dir, opt_gross_margin=0.4, generate_html=True
       )
-      with warnings.catch_warnings():
-        warnings.simplefilter("ignore", UserWarning)
-        orch = self._make_orchestrator(out_dir)
-      self.assertTrue(orch.simple_optimization)
+      # r = (1 - m) / m for a discount; a margin makes the threshold bound
+      # the marginal ROI.
+      self.assertAlmostEqual(orch.opt_threshold_roi, 1.5)
+      self.assertEqual(orch.threshold_roi_type, "marginal")
+      out, total, metadata = self._run(orch, df)
+      html_files = glob.glob(os.path.join(out_dir, "*.html"))
+      self.assertTrue(html_files, sorted(os.listdir(out_dir)))
+      with open(html_files[0]) as fh:
+        html = fh.read()
 
-      with mock.patch.object(
-          workflow.optimization, "optimize_saturation"
-      ) as mock_saturation_opt, mock.patch.object(
-          workflow.optimization, "optimize"
-      ) as mock_simple_opt:
-        with warnings.catch_warnings(record=True):
-          warnings.simplefilter("always")
-          orch.run_full_pipeline(df=df, scaler=scaler, top_n=1, n_reps=1)
-
-      mock_saturation_opt.assert_not_called()
-      mock_simple_opt.assert_called_once()
-
-      # The simple optimizer must still be pointed at the roi_output tree
-      # and receive the orchestrator's opt_threshold_roi (default 1.0).
-      out_dir_kwarg = mock_simple_opt.call_args.kwargs["out_dir"]
-      self.assertIn("roi_output", out_dir_kwarg)
-      self.assertEqual(
-          mock_simple_opt.call_args.kwargs["threshold_roi"],
-          orch.opt_threshold_roi,
-      )
-      self.assertEqual(orch.opt_threshold_roi, workflow.DEFAULT_THRESHOLD_ROI)
-      # ... and the outcome column, so the `<prefix>_<outcome>.png` chart
-      # (observed vs projected outcome) is drawn on the roi_output 007 tab.
-      self.assertEqual(mock_simple_opt.call_args.kwargs["outcome_col"], "sales")
-      # metadata.json reports the forced value.
-      with open(os.path.join(out_dir, "metadata.json")) as fh:
-        metadata = json.load(fh)
-      self.assertTrue(metadata["simple_optimization"])
+    self.assertEqual(total["cost_function"], "sales_coupled")
+    self.assertEqual(int(total["n_rows_cost_formula_checked"]), len(df))
+    self.assertEqual(int(total["n_rows_cost_formula_match"]), len(df))
+    self.assertAlmostEqual(total["threshold_roi"], 1.5)
+    self.assertEqual(total["threshold_roi_source"], "opt_gross_margin")
+    self.assertEqual(total["threshold_roi_formula"], "(1 - m) / m")
+    self.assertAlmostEqual(total["gross_margin"], 0.4)
+    self.assertTrue(pd.isna(total["implied_gross_margin"]))
+    out = out.sort_values(["geo", "date"]).reset_index(drop=True)
+    df = df.sort_values(["geo", "date"]).reset_index(drop=True)
+    zero = (df["discount"] == 0).to_numpy()
+    np.testing.assert_array_equal(out["optimized_discount"][zero], 0.0)
+    # The cost of the optimized discount is charged on the optimized sales.
+    d_opt = out["optimized_discount"]
+    np.testing.assert_allclose(
+        out["optimized_discount_spend"][~zero],
+        (out["optimized_sales"] * d_opt / (1.0 - d_opt))[~zero],
+        rtol=1e-6,
+    )
+    # Gross profit of a discount: m KPI - (1 - m) cost, before and after.
+    np.testing.assert_allclose(
+        out["incremental_gross_profit_discount"],
+        0.4 * out["estimated_incremental_KPI_discount"]
+        - 0.6 * out["discount_amount"],
+    )
+    np.testing.assert_allclose(
+        out["optimized_incremental_gross_profit_discount"],
+        0.4 * out["optimized_incremental_KPI_discount"]
+        - 0.6 * out["optimized_discount_spend"],
+    )
+    self.assertAlmostEqual(
+        total["optimized_incremental_gross_profit_discount"],
+        out["optimized_incremental_gross_profit_discount"].sum(),
+        places=5,
+    )
+    # "marginal" with the break-even threshold maximizes the gross profit of
+    # every allocation unit, and the actual plan is one of the candidates.
+    self.assertGreaterEqual(
+        out["optimized_incremental_gross_profit_discount"].sum(),
+        out["incremental_gross_profit_discount"].sum() - 1e-6,
+    )
+    self.assertEqual(metadata["opt_gross_margin"], 0.4)
+    self.assertAlmostEqual(metadata["opt_threshold_roi"], 1.5)
+    self.assertAlmostEqual(
+        metadata["opt_threshold_roi_by_treatment"]["discount"], 1.5
+    )
+    self.assertEqual(metadata["opt_threshold_roi_source"], "opt_gross_margin")
+    self.assertEqual(metadata["opt_threshold_roi_formula"], "(1 - m) / m")
+    phase4 = metadata["phase4_optimization"]["discount"]
+    self.assertEqual(phase4["cost_function"], "sales_coupled")
+    # The report: the treatment chart and the gross-profit chart of the tab,
+    # and the data behind the gross-profit rows of the yearly matrix.
+    self.assertIn('id="img_discount_007_treatment"', html)
+    self.assertIn('id="img_discount_007_profit_before_after"', html)
+    self.assertIn("sales_coupled", html)
+    self.assertIn('"treatment_aggregation": "sales_weighted_mean"', html)
 
 
 class SaturationEndToEndTest(unittest.TestCase):
@@ -1530,20 +1655,24 @@ class GeoSixDailyEndToEndTest(unittest.TestCase):
 
 
 class MarginalThresholdEndToEndTest(unittest.TestCase):
-  """``threshold_roi_type = "marginal"`` from the config to every output.
+  """``threshold_roi_type = "marginal"`` and a threshold column, end to end.
 
   The ``power`` family has ``fbar'(T) = alpha fbar(T) / T``, so a marginal ROI
   of ``r`` is an ROI of ``r / alpha``.  Under ``roi_target`` every row funded
-  below its support cap therefore shows ``optimized_roi = r / alpha``, where
-  the default ``"average"`` would show ``r``.
+  below its support cap therefore shows ``optimized_roi = r / alpha`` with the
+  threshold ``r`` of that row, where the default ``"average"`` would show
+  ``r``.
 
   FLAML is patched with ``helpers.deterministic_fit``.
   """
 
   def test_marginal_type_reaches_the_optimizer_and_the_outputs(self):
-    """The setting drives the allocation and is named in every output."""
-    r = 0.2
+    """The settings drive the allocation and are named in every output."""
     df = make_panel(n_geo=6, n_periods=30)
+    # One ROI threshold per row, in a column: 0.3 for the first three geos
+    # and 0.2 for the others.
+    geos = sorted(df["geo"].unique())
+    df["roi_floor"] = np.where(df["geo"].isin(geos[:3]), 0.3, 0.2)
     # One base level for every geo and little noise (make_panel draws a base
     # per geo), so that the effect of the spend is estimated closely.
     df["sales"] = (
@@ -1581,7 +1710,7 @@ class MarginalThresholdEndToEndTest(unittest.TestCase):
           treatment_spend_cols={"spend": "spend"},
           sales_col="sales",
           optimize=True,
-          opt_threshold_roi=r,
+          opt_threshold_roi="roi_floor",
           saturation_config={
               "saturation": {
                   "family": "power",
@@ -1604,6 +1733,7 @@ class MarginalThresholdEndToEndTest(unittest.TestCase):
           },
       )
       self.assertEqual(orch.threshold_roi_type, "marginal")
+      self.assertEqual(orch.opt_threshold_roi_col, "roi_floor")
       with mock.patch.object(
           flaml_dml.FlamlRegressorDoubleML, "fit", helpers.deterministic_fit
       ), warnings.catch_warnings(), contextlib.redirect_stdout(log):
@@ -1628,21 +1758,48 @@ class MarginalThresholdEndToEndTest(unittest.TestCase):
         "marginal",
     )
     self.assertIn('"threshold_roi_type": "marginal"', html)
+    # The threshold column: no single number holds for the run, and the
+    # metadata, the metrics and the report name the column.
+    self.assertEqual(metadata["opt_threshold_roi_column"], "roi_floor")
+    self.assertEqual(metadata["opt_threshold_roi_source"], "opt_threshold_roi")
+    self.assertIsNone(metadata["opt_threshold_roi"])
+    self.assertEqual(
+        metadata["opt_threshold_roi_by_treatment"], {"spend": None}
+    )
+    self.assertTrue((metrics["threshold_roi_column"] == "roi_floor").all())
+    total = metrics[
+        (metrics["target_geo"] == "all") & (metrics["target_item"] == "all")
+    ].iloc[0]
+    self.assertEqual(total["threshold_roi_min"], 0.2)
+    self.assertEqual(total["threshold_roi_max"], 0.3)
+    by_geo = metrics[metrics["target_item"] == "all"].set_index("target_geo")
+    self.assertEqual(by_geo.loc[geos[0], "threshold_roi"], 0.3)
+    self.assertEqual(by_geo.loc[geos[-1], "threshold_roi"], 0.2)
+    self.assertIn('"threshold_column": "roi_floor"', html)
 
     # The allocation: an ROI of r / alpha below the support cap (the maximum
-    # spend of the geo x item cell) and at least that at the cap.
+    # spend of the geo x item cell) and at least that at the cap, with the
+    # threshold r of the row.
     self.assertEqual(metrics["saturation_family"].iloc[0], "power")
     alpha = float(metrics["alpha_hat"].iloc[0])
+    r = out["roi_floor"]
+    self.assertEqual(sorted(r.unique()), [0.2, 0.3])
     spend = out["optimized_spend"]
     cell_max = out.groupby(["geo", "item"])["spend"].transform("max")
     funded = spend > 1e-9
     below_cap = funded & (spend < cell_max * (1 - 1e-9))
     self.assertGreater(int(below_cap.sum()), len(out) // 2)
+    self.assertEqual(sorted(r[below_cap].unique()), [0.2, 0.3])
     np.testing.assert_allclose(
-        out.loc[below_cap, "optimized_roi_spend"], r / alpha, rtol=1e-6
+        out.loc[below_cap, "optimized_roi_spend"],
+        r[below_cap] / alpha,
+        rtol=1e-6,
     )
     self.assertTrue(
-        (out.loc[funded, "optimized_roi_spend"] >= r / alpha * (1 - 1e-6)).all()
+        (
+            out.loc[funded, "optimized_roi_spend"]
+            >= r[funded] / alpha * (1 - 1e-6)
+        ).all()
     )
 
 

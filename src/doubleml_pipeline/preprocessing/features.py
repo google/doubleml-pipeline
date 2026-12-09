@@ -141,17 +141,24 @@ def create_amount_from_pct(
 ) -> pd.DataFrame:
   """Converts a percentage discount/rate treatment column into a monetary amount column.
 
-  Formula: Discount_amt = Sales_actual * (d_col / (1 - d_col))
-  Clips d_col to a maximum of 0.999 to prevent division by zero.
+  Formula: Discount_amt = Sales_actual * (d_col / (1 - d_col)), where
+  Sales_actual are the sales after the discount.  The rate must be below 1
+  (100%) on every row: at 1 the whole price is given away, the sales after
+  the discount are 0 and the amount is undefined.
 
   Args:
     df: The input DataFrame.
     sales_col: The name of the column containing sales amounts.
-    d_col: The name of the column containing the percentage discount.
+    d_col: The name of the column containing the percentage discount (a
+      share of the price before the discount, e.g. 0.15 for 15%).
     output_col: The name of the column to output the calculated amount to.
 
   Returns:
     A new DataFrame with the added monetary amount column.
+
+  Raises:
+    ValueError: If ``sales_col`` or ``d_col`` is not a column of ``df``, or
+      if ``d_col`` holds a rate of 1 or more.
   """
   if sales_col not in df.columns:
     raise ValueError(f"sales_col '{sales_col}' not found in dataframe.")
@@ -159,6 +166,13 @@ def create_amount_from_pct(
     raise ValueError(f"d_col '{d_col}' not found in dataframe.")
 
   df_out = df.copy()
-  pct_clipped = df_out[d_col].clip(upper=0.999)
-  df_out[output_col] = df_out[sales_col] * (pct_clipped / (1.0 - pct_clipped))
+  rate = df_out[d_col]
+  n_invalid = int((rate >= 1.0).sum())
+  if n_invalid:
+    raise ValueError(
+        f"d_col '{d_col}' must be below 1 (100%) on every row; {n_invalid}"
+        f" row(s) hold a rate of 1 or more (maximum {rate.max()}). A rate is"
+        " a share of the price before the discount, e.g. 0.15 for 15%."
+    )
+  df_out[output_col] = df_out[sales_col] * (rate / (1.0 - rate))
   return df_out

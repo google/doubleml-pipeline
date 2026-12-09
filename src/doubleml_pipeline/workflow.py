@@ -30,6 +30,8 @@ from typing import Dict
 from typing import Iterable
 from typing import List
 from typing import Optional
+from typing import Tuple
+from typing import Union
 import warnings
 
 import joblib
@@ -378,6 +380,21 @@ _LEARNER_KEYS = frozenset({
 })
 # Default ROI floor r = 1.0 across every optimizer path.
 DEFAULT_THRESHOLD_ROI = 1.0
+# The rule of `opt_threshold_roi`, as the text of its error messages.  A
+# threshold of 0 ("no requirement") is one setting for the whole run, so a
+# column, which holds the requirement of every row, has no 0.
+_THRESHOLD_ROI_RULE = (
+    "opt_threshold_roi must be a number that is 0 or more (e.g. 2.5), or the"
+    " name of a column holding one ROI threshold greater than 0 per row."
+)
+# The rule of `opt_gross_margin`, as the text of its error messages.  The
+# gross margin m is the share of the sales that is left after the cost of
+# goods; a business has 0 < m < 1.
+_GROSS_MARGIN_RULE = (
+    "opt_gross_margin must be a number greater than 0 and less than 1 (e.g."
+    " 0.4 for a gross margin of 40%), or the name of a column holding one such"
+    " number per row."
+)
 
 
 def _validate_config(saturation_config: Dict[str, Any]) -> None:
@@ -578,7 +595,11 @@ class CausalWorkflowOrchestrator:
       # True otherwise. An explicit True/False from the caller always wins.
       simple_optimization: Optional[bool] = None,
       opt_periods: Optional[tuple[Any, Any]] = None,
-      opt_threshold_roi: float = DEFAULT_THRESHOLD_ROI,
+      # The ROI threshold: one number (0 or more) for all rows, or the name of
+      # a column holding one threshold (greater than 0) per row.  `None` means
+      # "not given": the threshold then comes from `opt_gross_margin` or,
+      # without it, is DEFAULT_THRESHOLD_ROI.
+      opt_threshold_roi: Optional[Union[float, str]] = None,
       opt_other_cost_variables: Optional[List[str]] = None,
       generate_html: bool = True,
       # Geos / items whose rows are allocation units of the
@@ -596,6 +617,15 @@ class CausalWorkflowOrchestrator:
       # Phase 1 / Phase 3 run then fits that fixed theta*.  "per_fold": the
       # previous behaviour (a FLAML search inside every fold).
       hparam_policy: str = DEFAULT_HPARAM_POLICY,
+      # ---- Gross margin ---------------------------------------------------
+      # The gross margin `m` of the optimization: a number greater than 0 and
+      # less than 1 for all rows, or the name of a column holding one margin
+      # per row.  The ROI threshold of every treatment is then derived from it
+      # (`optimization.threshold_from_margin`: 1 / m for spend / impressions,
+      # (1 - m) / m for price / percentage) and bounds the marginal ROI unless
+      # `threshold_roi_type` says otherwise.
+      # Give either this or `opt_threshold_roi`, not both.
+      opt_gross_margin: Optional[Union[float, str]] = None,
   ):
     """Initializes the central parameters for orchestration tasks."""
     # Validate parameters
@@ -770,33 +800,10 @@ class CausalWorkflowOrchestrator:
       simple_optimization = self.sat_family is None
     self.simple_optimization_derived = bool(simple_optimization)
 
-    # ... except for non-spend treatments.  The saturation-aware optimizer
-    # budgets the treatment column directly, which presupposes `g(T) = T` --
-    # the treatment IS the money.  For "percentage" / "impressions" / "price"
-    # a cost model `spend = g(treatment)` would be required and is not yet
-    # specified, so those types ALWAYS run the simple optimizer:
-    # `simple_optimization` is forced to True (and reported as such in
-    # metadata.json / the HTML header).
-    non_spend_treatments = [
-        d
-        for d in self.d_cols
-        if self.treatment_types.get(d, "spend") != "spend"
-    ]
-    forced_simple_optimization = bool(non_spend_treatments) and (
-        not simple_optimization
-    )
-    self.simple_optimization_forced = forced_simple_optimization
-    if forced_simple_optimization:
-      described = ", ".join(
-          f"'{d}' ({self.treatment_types[d]})" for d in non_spend_treatments
-      )
-      warnings.warn(
-          "simple_optimization is forced to True because the saturation-aware"
-          " optimizer is only implemented for treatment_type='spend';"
-          f" treatment(s) {described} will use the simple optimizer.",
-          UserWarning,
-      )
-      simple_optimization = True
+    # The saturation-aware optimizer serves every treatment type: for
+    # "percentage" / "impressions" / "price" a cost function turns the
+    # treatment into money (`_cost_function_for`), so no type forces the
+    # simple optimizer.
 
     optimization_cfg = dict(saturation_config.get("optimization") or {})
     budget_increment = optimization_cfg.get("budget_increment", 0.0)
@@ -808,10 +815,26 @@ class CausalWorkflowOrchestrator:
           f"budget_increment must be >= -1 (got {budget_increment})."
       )
     self.budget_increment = float(budget_increment)
+    # The treatment the optimizer works on (it runs for a single treatment
+    # only) decides the defaults of budget_mode and threshold_roi_type: a
+    # `price` / `percentage` discount has no budget that moves between rows
+    # and is judged by the return of its last unit, so it defaults to
+    # "roi_target" / "marginal"; `spend` / `impressions` default to "fixed" /
+    # "average".  A value given by the caller always wins.
+    primary_type = (
+        self.treatment_types[self.d_cols[0]]
+        if len(self.d_cols) == 1
+        else "spend"
+    )
+    discount_like = primary_type in optimization.DISCOUNT_TREATMENT_TYPES
     # budget_mode (fixed | roi_target) and
     # budget_reallocate (fixed only, default True).
+    self.budget_mode_given = bool(optimization_cfg.get("budget_mode"))
     self.budget_mode = (
-        str(optimization_cfg.get("budget_mode", "fixed") or "fixed")
+        str(
+            optimization_cfg.get("budget_mode")
+            or ("roi_target" if discount_like else "fixed")
+        )
         .strip()
         .lower()
     )
@@ -831,11 +854,24 @@ class CausalWorkflowOrchestrator:
         .strip()
         .lower()
     )
-    # threshold_roi_type: opt_threshold_roi bounds the ROI of every unit
-    # ("average", default) or its marginal ROI ("marginal"); validated by
-    # _validate_config above.
+    # threshold_roi_type: the threshold bounds the ROI of every unit
+    # ("average") or its marginal ROI ("marginal"); validated by
+    # _validate_config above.  Without a value from the caller it is
+    # "marginal" for a `price` / `percentage` treatment and whenever the
+    # threshold comes from a gross margin (the break-even point of the last
+    # unit of cost is what maximizes the gross profit), "average" otherwise.
+    self.threshold_roi_type_given = bool(
+        optimization_cfg.get("threshold_roi_type")
+    )
     self.threshold_roi_type = (
-        str(optimization_cfg.get("threshold_roi_type", "average") or "average")
+        str(
+            optimization_cfg.get("threshold_roi_type")
+            or (
+                "marginal"
+                if discount_like or opt_gross_margin is not None
+                else "average"
+            )
+        )
         .strip()
         .lower()
     )
@@ -856,14 +892,8 @@ class CausalWorkflowOrchestrator:
     # it is almost never what the caller meant: Phase 0 would pay for the full
     # alpha search and the simple optimizer would then ignore the estimated
     # curve entirely. Only reachable by passing simple_optimization=True
-    # explicitly, since the derived value would have been False (non-spend
-    # treatments always run the simple optimizer, see above, so no warning).
-    if (
-        optimize
-        and simple_optimization
-        and self.sat_family is not None
-        and not non_spend_treatments
-    ):
+    # explicitly, since the derived value would have been False.
+    if optimize and simple_optimization and self.sat_family is not None:
       warnings.warn(
           "simple_optimization=True was passed explicitly together with"
           f" saturation family '{self.sat_family}'. Phase 0 will still"
@@ -918,24 +948,96 @@ class CausalWorkflowOrchestrator:
 
     self.opt_periods = opt_periods
 
-    if not isinstance(opt_threshold_roi, (int, float)) or isinstance(
-        opt_threshold_roi, bool
-    ):
-      raise ValueError("opt_threshold_roi must be a numeric value.")
-    # The ROI threshold r is a lower bound (on the ROI of every unit or, with
-    # threshold_roi_type = "marginal", on its marginal ROI) with r >= 0; a
-    # negative threshold is rejected at initialization.
-    if float(opt_threshold_roi) < 0.0:
+    # The ROI threshold r comes from `opt_threshold_roi` (one number, or one
+    # value per row from a column), from the gross margin `opt_gross_margin`
+    # (r = 1 / m for spend / impressions, (1 - m) / m for price / percentage)
+    # or, when neither is given, is DEFAULT_THRESHOLD_ROI.  A threshold and a
+    # gross margin are the same number in two forms, so two sources would be
+    # ambiguous.
+    if opt_threshold_roi is not None and opt_gross_margin is not None:
       raise ValueError(
-          f"opt_threshold_roi must be >= 0 (got {opt_threshold_roi})."
+          "opt_threshold_roi and opt_gross_margin were both given. Give one:"
+          " the ROI threshold is derived from the gross margin."
       )
-    self.opt_threshold_roi = opt_threshold_roi
-    # roi_target needs r > 0 (with r = 0 every unit
-    # would merely sit at its historical maximum).
-    if self.budget_mode == "roi_target" and float(opt_threshold_roi) == 0.0:
+    self.opt_gross_margin = opt_gross_margin
+    # A threshold or a gross margin given as a column name holds one value
+    # per row: the threshold of every row is read (or derived from the
+    # margin) in Phase 4 (`_threshold_roi_for`); the values are checked at the
+    # start of the run (`_validate_threshold_columns`).
+    self.opt_threshold_roi_col: Optional[str] = None
+    self.opt_gross_margin_col: Optional[str] = None
+    # The threshold the caller gave as a number (or the default); None when
+    # the threshold is a column or is derived from the gross margin.  The
+    # formula of a gross margin depends on the treatment type, so the
+    # threshold in force is always read per treatment
+    # (`threshold_roi_by_treatment`).
+    self._threshold_roi_given: Optional[float] = None
+    if opt_gross_margin is None:
+      if opt_threshold_roi is None:
+        self.opt_threshold_roi_source = "default"
+        opt_threshold_roi = DEFAULT_THRESHOLD_ROI
+      else:
+        self.opt_threshold_roi_source = "opt_threshold_roi"
+      if isinstance(opt_threshold_roi, str):
+        if not opt_threshold_roi:
+          raise ValueError(_THRESHOLD_ROI_RULE)
+        self.opt_threshold_roi_col = opt_threshold_roi
+      else:
+        if not isinstance(opt_threshold_roi, (int, float)) or isinstance(
+            opt_threshold_roi, bool
+        ):
+          raise ValueError(_THRESHOLD_ROI_RULE)
+        # The ROI threshold r is a lower bound (on the ROI of every unit or,
+        # with threshold_roi_type = "marginal", on its marginal ROI) with r
+        # >= 0.  A comparison with NaN is False, so NaN is rejected as well.
+        if not 0.0 <= float(opt_threshold_roi) < np.inf:
+          raise ValueError(
+              f"{_THRESHOLD_ROI_RULE} (Got {opt_threshold_roi}.)"
+          )
+        self._threshold_roi_given = opt_threshold_roi
+    else:
+      self.opt_threshold_roi_source = "opt_gross_margin"
+      if isinstance(opt_gross_margin, str):
+        if not opt_gross_margin:
+          raise ValueError(_GROSS_MARGIN_RULE)
+        self.opt_gross_margin_col = opt_gross_margin
+      else:
+        if isinstance(opt_gross_margin, bool) or not isinstance(
+            opt_gross_margin, (int, float, np.integer, np.floating)
+        ):
+          raise ValueError(_GROSS_MARGIN_RULE)
+        margin = float(opt_gross_margin)
+        # A comparison with NaN is False, so NaN is rejected as well.
+        if not 0.0 < margin < 1.0:
+          raise ValueError(f"{_GROSS_MARGIN_RULE} (Got {opt_gross_margin}.)")
+        self.opt_gross_margin = margin
+    # Whether the saturation-aware optimizer is what `optimize=True` runs
+    # (Phase 0 may still select the linear model and fall back to the simple
+    # one).
+    saturation_optimizer = bool(optimize) and not simple_optimization
+    # roi_target needs r > 0 (with r = 0 every unit would merely sit at its
+    # historical maximum).  A gross margin never gives r = 0 (0 < m < 1) and a
+    # threshold column holds no 0, so only a threshold given as the number 0
+    # can fail here.  A budget_mode given by the caller is checked as before;
+    # the "roi_target" default of a price / percentage treatment only when the
+    # saturation-aware optimizer runs, so that a simple optimization with r =
+    # 0 keeps working.
+    if (
+        self.budget_mode == "roi_target"
+        and self._threshold_roi_given is not None
+        and float(self._threshold_roi_given) == 0.0
+        and (self.budget_mode_given or saturation_optimizer)
+    ):
+      hint = ""
+      if not self.budget_mode_given:
+        hint = (
+            f" 'roi_target' is the default budget_mode of a '{primary_type}'"
+            " treatment; set saturation_config['optimization']['budget_mode']"
+            " = 'fixed' to keep a threshold of 0."
+        )
       raise ValueError(
           "saturation_config['optimization']['budget_mode'] = 'roi_target'"
-          " requires opt_threshold_roi > 0 (got 0)."
+          f" requires opt_threshold_roi > 0 (got 0).{hint}"
       )
     # opt_geos / opt_items restrict the allocation units.
     for name, value, column in (
@@ -1063,6 +1165,10 @@ class CausalWorkflowOrchestrator:
       required["opt_other_cost_variables"] = list(
           dict.fromkeys(self.opt_other_cost_variables)
       )
+    if self.opt_threshold_roi_col:
+      required["opt_threshold_roi"] = [self.opt_threshold_roi_col]
+    if self.opt_gross_margin_col:
+      required["opt_gross_margin"] = [self.opt_gross_margin_col]
     if self.ground_truth_existence:
       required["ground_truth_effect_column"] = list(
           dict.fromkeys(self.ground_truth_effect_column)
@@ -1119,10 +1225,15 @@ class CausalWorkflowOrchestrator:
       if ttype == "percentage":
         if d_col in df.columns:
           vals = df[d_col].dropna().values
-          if len(vals) > 0 and (np.any(vals < 0.0) or np.any(vals > 1.0)):
+          # A rate of 1 (100%) gives the whole price away: the sales after
+          # the discount are 0 and its cost `sales * d / (1 - d)` is
+          # undefined.
+          if len(vals) > 0 and (np.any(vals < 0.0) or np.any(vals >= 1.0)):
             raise ValueError(
                 f"Treatment column '{d_col}' is marked as 'percentage', but"
-                " contains values outside [0.0, 1.0]."
+                " contains values below 0 or of 1 (100%) or more. A"
+                " 'percentage' treatment is a rate with 0 <= rate < 1, e.g."
+                " 0.15 for 15%."
             )
         if not self.sales_col or self.sales_col not in df.columns:
           raise ValueError(
@@ -2107,6 +2218,266 @@ class CausalWorkflowOrchestrator:
     if self.sat_family is None:
       return None
     return self._selected_family.get(d_col, self.sat_family)
+
+  def _validate_threshold_columns(self, df: pd.DataFrame) -> None:
+    """Checks the values of a threshold column or a gross margin column.
+
+    Runs at the start of `run_full_pipeline`, before any estimation.  Every
+    row needs one value, because the ROI threshold of the row is read or
+    derived from it: an ROI threshold greater than 0 (`opt_threshold_roi`
+    given as a column), or a gross margin greater than 0 and less than 1
+    (`opt_gross_margin` given as a column; the rule of a margin given as a
+    number).
+
+    Args:
+      df: The input DataFrame (after `_validate_columns`).
+
+    Raises:
+      ValueError: If a value is missing, not numeric or out of range.
+    """
+    for argument, col, values_needed, upper in (
+        (
+            "opt_threshold_roi",
+            self.opt_threshold_roi_col,
+            "ROI threshold greater than 0",
+            np.inf,
+        ),
+        (
+            "opt_gross_margin",
+            self.opt_gross_margin_col,
+            "gross margin greater than 0 and less than 1",
+            1.0,
+        ),
+    ):
+      if not col:
+        continue
+      values = pd.to_numeric(df[col], errors="coerce").to_numpy(dtype=float)
+      # A comparison with NaN is False, so a missing value is counted as well.
+      bad = ~((values > 0.0) & (values < upper))
+      if np.any(bad):
+        raise ValueError(
+            f"{argument} = '{col}': {int(bad.sum())} of {len(values)}"
+            f" row(s) hold no {values_needed}"
+            " (missing, not numeric or out of range). Every row needs one."
+        )
+
+  def _scalar_threshold_for(self, d_col: str) -> Optional[float]:
+    """Returns the ROI threshold of treatment `d_col` when it is one number.
+
+    This is the one place that turns the caller's setting into the threshold
+    of a treatment: `opt_threshold_roi` (or `DEFAULT_THRESHOLD_ROI`) as given,
+    or the gross margin through `optimization.threshold_from_margin`, whose
+    formula depends on the type of the treatment.
+
+    Args:
+      d_col: Treatment column.
+
+    Returns:
+      The threshold, or `None` for a threshold column or a gross margin column
+      (the threshold then differs by row; see `_threshold_roi_for`).
+    """
+    if self.opt_gross_margin is None:
+      return self._threshold_roi_given
+    if self.opt_gross_margin_col:
+      return None
+    return float(
+        optimization.threshold_from_margin(
+            self.opt_gross_margin, self.treatment_types.get(d_col, "spend")
+        )
+    )
+
+  def threshold_roi_by_treatment(self) -> Dict[str, Optional[float]]:
+    """Returns the ROI threshold of every treatment in `d_cols`.
+
+    With a gross margin the thresholds of two treatments differ when their
+    types do: `opt_gross_margin = 0.4` gives `1 / m = 2.5` for a `spend`
+    treatment and `(1 - m) / m = 1.5` for a `percentage` treatment.
+
+    Returns:
+      `{treatment: threshold}`; a threshold is `None` for a threshold column
+      or a gross margin column (one threshold per row).  Written to
+      `metadata.json["opt_threshold_roi_by_treatment"]`.
+    """
+    return {d_col: self._scalar_threshold_for(d_col) for d_col in self.d_cols}
+
+  @property
+  def opt_threshold_roi(self) -> Optional[float]:
+    """The ROI threshold when one number holds for every treatment.
+
+    `None` when the thresholds differ by treatment (a gross margin with
+    treatments of different types) or by row (a threshold column or a gross
+    margin column); read `threshold_roi_by_treatment` then.
+    """
+    if self.opt_gross_margin is None:
+      return self._threshold_roi_given
+    thresholds = set(self.threshold_roi_by_treatment().values())
+    return thresholds.pop() if len(thresholds) == 1 else None
+
+  @property
+  def opt_threshold_roi_formula(self) -> Optional[str]:
+    """The formula that turned the gross margin into the ROI threshold.
+
+    `None` without a gross margin, and when the formulas differ by treatment
+    (treatments of different types).
+    """
+    if self.opt_gross_margin is None:
+      return None
+    formulas = {
+        optimization.threshold_formula(self.treatment_types.get(d_col, "spend"))
+        for d_col in self.d_cols
+    }
+    return formulas.pop() if len(formulas) == 1 else None
+
+  def _threshold_roi_for(
+      self, d_col: str, df: pd.DataFrame
+  ) -> Tuple[Any, Any, Dict[str, Any]]:
+    """Returns the ROI threshold of treatment `d_col` for Phase 4.
+
+    The threshold comes from `opt_threshold_roi` (a number or a column), from
+    the gross margin `opt_gross_margin` through
+    `optimization.threshold_from_margin` (the formula depends on the treatment
+    type), or is `DEFAULT_THRESHOLD_ROI`.
+
+    Args:
+      d_col: Treatment column.
+      df: The consolidated frame (a threshold column or a gross margin column
+        is read from it).
+
+    Returns:
+      `(threshold, gross_margin, record)`: the threshold and the gross margin
+      as a number, or as one value per row of `df` for a column
+      (`gross_margin` is `None` when no margin was given), and the record of
+      where the threshold comes from (`optimization.threshold_columns`).
+    """
+    ttype = self.treatment_types.get(d_col, "spend")
+    record = {
+        "source": self.opt_threshold_roi_source,
+        "formula": None,
+        "threshold_roi_column": self.opt_threshold_roi_col,
+        "gross_margin_column": self.opt_gross_margin_col,
+    }
+    if self.opt_threshold_roi_col:
+      threshold = pd.to_numeric(
+          df[self.opt_threshold_roi_col], errors="coerce"
+      ).to_numpy(dtype=float)
+      return threshold, None, record
+    if self.opt_gross_margin is None:
+      return self._threshold_roi_given, None, record
+    record["formula"] = optimization.threshold_formula(ttype)
+    if not self.opt_gross_margin_col:
+      return (
+          self._scalar_threshold_for(d_col),
+          float(self.opt_gross_margin),
+          record,
+      )
+    margin = pd.to_numeric(
+        df[self.opt_gross_margin_col], errors="coerce"
+    ).to_numpy(dtype=float)
+    return optimization.threshold_from_margin(margin, ttype), margin, record
+
+  @staticmethod
+  def _threshold_text(threshold: Any) -> str:
+    """The ROI threshold as log text: its value, or its median per row."""
+    values = np.asarray(threshold, dtype=float)
+    if values.ndim == 0:
+      return f"{float(values):g}"
+    return f"per row (median {float(np.median(values)):g})"
+
+  def _cost_function_for(self, d_col: str, df: pd.DataFrame) -> Dict[str, Any]:
+    """Selects the cost function of treatment `d_col` for Phase 4.
+
+    The saturation-aware optimizer counts money.  `optimization.COST_FUNCTIONS`
+    lists how the treatment of a row becomes money:
+
+    * `spend`: the treatment is the money.
+    * `impressions`: the unit cost of the row times the treatment (its cost
+      formula has no sales term, so nothing couples it to the outcome).
+    * `price`: the sales-coupled cost when the pipeline built the cost itself
+      from `sales_col` (quantity x gap, no `treatment_spend_cols` entry); the
+      unit cost of the row when the caller gave the cost column.
+    * `percentage`: the cost column is always the caller's.  When it equals
+      `sales_col * d / (1 - d)` on every row (the cost of a discount on all
+      sales, `optimization.discount_cost_matches_sales`) the sales-coupled
+      cost applies; otherwise (a coupon that part of the sales redeems, a
+      rebate, a rounded amount, ...) the unit cost of the row.
+
+    The sales-coupled cost follows the sales through `theta * fbar(T)`, so it
+    also needs the outcome to be the sales (`y_col == sales_col`); a lagged
+    treatment never gets it (its cost was incurred in an earlier period).
+
+    Args:
+      d_col: Treatment column.
+      df: The consolidated frame.
+
+    Returns:
+      `cost_function`, `cost_scale_col` (the benchmark price column of a
+      sales-coupled `price` treatment), `cost_column`, `cost_function_reason`
+      and, for a `percentage` treatment, the numbers of rows checked and
+      matching (`n_rows_cost_formula_checked`, `n_rows_cost_formula_match`).
+    """
+    ttype = self.treatment_types.get(d_col, "spend")
+    cost_col = self.treatment_spend_cols.get(d_col)
+    info: Dict[str, Any] = {
+        "cost_function": optimization.COST_TREATMENT,
+        "cost_scale_col": None,
+        "cost_column": cost_col,
+        "cost_function_reason": "the treatment is the money",
+        "n_rows_cost_formula_checked": None,
+        "n_rows_cost_formula_match": None,
+    }
+    if ttype == "spend":
+      return info
+    info["cost_function"] = optimization.COST_FIXED_UNIT
+    sales_is_outcome = bool(self.sales_col) and self.sales_col == self.y_col
+    if ttype == "impressions":
+      info["cost_function_reason"] = (
+          "the cost of impressions does not depend on the sales"
+      )
+      return info
+    if ttype == price_benchmark.PRICE_TYPE:
+      record = self._price_benchmark_records.get(d_col) or {}
+      benchmark_col = record.get("benchmark_column")
+      if record.get("cost_source") != "auto":
+        reason = "the cost column was given by the caller"
+      elif record.get("lag"):
+        reason = "a lagged treatment"
+      elif not sales_is_outcome:
+        reason = "the outcome is not sales_col"
+      elif not benchmark_col or benchmark_col not in df.columns:
+        reason = "no benchmark price column"
+      else:
+        info["cost_function"] = optimization.COST_SALES_COUPLED
+        info["cost_scale_col"] = benchmark_col
+        reason = "the pipeline built the cost from sales_col (quantity x gap)"
+      info["cost_function_reason"] = reason
+      return info
+    # percentage: check the caller's cost column against the sales.  The
+    # three columns exist: the checks at the start of the run stop it
+    # otherwise.
+    matches = optimization.discount_cost_matches_sales(
+        df[self.sales_col], df[d_col], df[cost_col]
+    )
+    n_rows, n_match = int(matches.size), int(matches.sum())
+    info["n_rows_cost_formula_checked"] = n_rows
+    info["n_rows_cost_formula_match"] = n_match
+    all_match = n_rows > 0 and n_match == n_rows
+    if price_benchmark.split_lag(d_col)[1]:
+      reason = "a lagged treatment"
+    elif not all_match:
+      reason = (
+          f"the cost column equals sales_col * d / (1 - d) on {n_match} of"
+          f" {n_rows} rows, not on all"
+      )
+    elif not sales_is_outcome:
+      reason = "the outcome is not sales_col"
+    else:
+      info["cost_function"] = optimization.COST_SALES_COUPLED
+      reason = (
+          f"the cost column equals sales_col * d / (1 - d) on all {n_rows}"
+          " rows"
+      )
+    info["cost_function_reason"] = reason
+    return info
 
   def _record_linear_fallback(self, d_col: str) -> None:
     """Warns about and records the Phase 4 linear fallback.
@@ -4060,7 +4431,7 @@ class CausalWorkflowOrchestrator:
     return found
 
   def _warn_treatment_lag_covariates(self) -> None:
-    """Warns, at the start of Phase 4, about treatment lags among X.
+    """Warns, at the start of the run, about treatment lags among X.
 
     The saturation-aware optimizer treats every geo x item x date row as an
     allocation unit whose response depends on that row's spend only (no
@@ -4070,6 +4441,10 @@ class CausalWorkflowOrchestrator:
     hence the CATE -- of later days, which the optimizer ignores.  Only the
     saturation-aware path is affected (the simple optimizer scales rows
     independently as well, but makes no claim of optimality).
+
+    It runs before the ``price`` step, which renames a ``price`` treatment
+    ``<c>`` to ``<c>_gap``: the lags ``<c>_l<n>`` of every treatment type are
+    then found under the name the caller gave.
     """
     if not (
         self.optimize
@@ -4082,14 +4457,15 @@ class CausalWorkflowOrchestrator:
       return
     detail = "; ".join(f"{d}: {cols}" for d, cols in found.items())
     message = (
-        "[Phase 4] The saturation-aware optimizer assumes no carryover (the"
-        " response of a row depends on that row's spend only), but lagged"
+        "The saturation-aware optimizer (Phase 4) assumes no carryover (the"
+        " response of a row depends on that row's treatment only), but lagged"
         f" treatment columns are used as covariates ({detail}). X_t then"
-        " depends on past T, so reallocating spend on one day also changes"
-        " the covariates of later days, which the per-row KKT allocation"
-        " ignores. Interpret the optimized allocation at the geo x item x"
-        " period level, consider optimization.reallocate_within = 'date', or"
-        " drop the treatment lags from x_cols / covariates_for_cate."
+        " depends on past T, so reallocating the treatment on one day also"
+        " changes the covariates of later days, which the per-row KKT"
+        " allocation ignores. Interpret the optimized allocation at the geo x"
+        " item x period level, consider optimization.reallocate_within ="
+        " 'date', or drop the treatment lags from x_cols /"
+        " covariates_for_cate."
     )
     print(f"  ├─ [Warning] {message}", flush=True)
     warnings.warn(message, UserWarning, stacklevel=2)
@@ -4119,6 +4495,10 @@ class CausalWorkflowOrchestrator:
     # columns; start from the configuration the caller gave.
     self._restore_price_config()
     self._validate_columns(df, scaler)
+    # Before the price step renames a `price` treatment `<c>` to `<c>_gap`:
+    # a lag `<c>_l<n>` among the covariates is found under the name the
+    # caller gave, for every treatment type.
+    self._warn_treatment_lag_covariates()
     # The run works on its own copy of the scaler (the price step below adds
     # the gap and benchmark columns to its lists): the caller's scaler is
     # never modified.
@@ -4129,6 +4509,7 @@ class CausalWorkflowOrchestrator:
     # `treatment_spend_cols` / `x_cols_list` are renamed accordingly.
     df = self._apply_price_treatments(df, scaler)
     self._validate_treatments(df)
+    self._validate_threshold_columns(df)
     actual_cores = os.cpu_count() if self.n_jobs == -1 else self.n_jobs
     print(
         "\n======================================================================"
@@ -4774,7 +5155,6 @@ class CausalWorkflowOrchestrator:
     print(
         "======================================================================"
     )
-    self._warn_treatment_lag_covariates()
 
     phase4_dir = os.path.join(self.output_dir, io.PHASE4_DIR)
     graph_dir = os.path.join(phase4_dir, "graph")
@@ -4961,8 +5341,8 @@ class CausalWorkflowOrchestrator:
         # does not support several treatments) is taken instead.
         if self.sat_family is not None and not self.simple_optimization:
           warnings.warn(
-              "Saturation-aware optimization supports a single treatment of"
-              f" type 'spend'; {len(self.d_cols)} treatments were given."
+              "Saturation-aware optimization supports a single treatment;"
+              f" {len(self.d_cols)} treatments were given."
               " Falling back to the existing optimization (saturation-aware"
               " optimization for several treatments is future work).",
               UserWarning,
@@ -5019,13 +5399,14 @@ class CausalWorkflowOrchestrator:
                 item_col=getattr(self, "item_col", None),
             )
 
-          # The saturation-aware optimizer budgets the treatment column
-          # directly, which is only meaningful when the treatment IS the money
-          # being spent (`g(T) = T`).  For "percentage" / "impressions" /
-          # "price" the constructor already forced `simple_optimization=True`
-          # (no cost model `spend = g(treatment)` is specified yet); the
-          # `ttype == "spend"` guard below is kept as a defensive invariant.
-          is_spend_treatment = ttype == "spend"
+          # The ROI threshold of this treatment (given directly or derived
+          # from the gross margin) and the cost function that turns the
+          # treatment into money for the saturation-aware optimizer (for
+          # `spend` the treatment is the money).
+          threshold_roi, gross_margin, threshold_record = (
+              self._threshold_roi_for(d_col, df_1a_consolidated)
+          )
+          cost_info = self._cost_function_for(d_col, df_1a_consolidated)
 
           # Phase 0 returned selected_family=None (the data
           # did not support saturation) -> automatic fallback to the existing
@@ -5034,7 +5415,6 @@ class CausalWorkflowOrchestrator:
           linear_fallback_opt = (
               self.optimize
               and not self.simple_optimization
-              and is_spend_treatment
               and self.sat_family is not None
               and self._family_for(d_col) is None
               and len(self.d_cols) <= 1
@@ -5044,11 +5424,7 @@ class CausalWorkflowOrchestrator:
 
           run_simple_opt = (
               self.optimize
-              and (
-                  self.simple_optimization
-                  or not is_spend_treatment
-                  or linear_fallback_opt
-              )
+              and (self.simple_optimization or linear_fallback_opt)
               and len(self.d_cols) <= 1
           )
           # The saturation-aware detailed optimizer. Mutually
@@ -5057,7 +5433,6 @@ class CausalWorkflowOrchestrator:
           run_saturation_opt = (
               self.optimize
               and not self.simple_optimization
-              and is_spend_treatment
               and self._family_for(d_col) is not None
               and len(self.d_cols) <= 1
           )
@@ -5100,11 +5475,14 @@ class CausalWorkflowOrchestrator:
                 treatment=d_col,
                 treatment_amt=financial_spend_col,
                 periods=opt_periods,
-                threshold_roi=self.opt_threshold_roi,
+                threshold_roi=threshold_roi,
                 other_cost_variables=self.opt_other_cost_variables,
                 target_geo="all",
                 target_item="all",
                 outcome_col=self.y_col,
+                treatment_type=ttype,
+                gross_margin=gross_margin,
+                threshold_record=threshold_record,
                 date_col=self.date_col,
                 geo_col=self.geo_col,
                 item_col=getattr(self, "item_col", None),
@@ -5133,8 +5511,11 @@ class CausalWorkflowOrchestrator:
                 f" on {self._treatment_normalization.get(d_col, 'none')}"
                 f" scale, T_ref={self._t_ref_for(d_col):.6g},"
                 f" budget_mode={self.budget_mode},"
-                f" threshold_roi={float(self.opt_threshold_roi):g},"
+                f" threshold_roi={self._threshold_text(threshold_roi)}"
+                f" ({threshold_record['source']}),"
                 f" threshold_roi_type={self.threshold_roi_type},"
+                f" cost_function={cost_info['cost_function']}"
+                f" ({cost_info['cost_function_reason']}),"
                 f" cap_quantile={self.cap_quantile:g},"
                 f" reallocate_within={self.reallocate_within}; no carryover"
                 " is modelled: spend moves across the allocation units"
@@ -5161,6 +5542,9 @@ class CausalWorkflowOrchestrator:
                 "assumptions": "no_carryover",
                 "opt_geos": self.opt_geos,
                 "opt_items": self.opt_items,
+                # How the treatment becomes money, and why this function.
+                "treatment_type": ttype,
+                **cost_info,
             })
             # Rebound so the optimizer's output columns are picked up by the
             # consolidated CSV written further below.
@@ -5175,7 +5559,7 @@ class CausalWorkflowOrchestrator:
                 gain=gain,
                 t_ref=t_ref_raw,
                 budget_increment=float(self.budget_increment or 0.0),
-                threshold_roi=self.opt_threshold_roi,
+                threshold_roi=threshold_roi,
                 other_cost_variables=self.opt_other_cost_variables,
                 target_geo="all",
                 target_item="all",
@@ -5187,6 +5571,20 @@ class CausalWorkflowOrchestrator:
                 cap_quantile=self.cap_quantile,
                 reallocate_within=self.reallocate_within,
                 threshold_roi_type=self.threshold_roi_type,
+                treatment_type=ttype,
+                cost_function=cost_info["cost_function"],
+                cost_scale_col=cost_info["cost_scale_col"],
+                gross_margin=gross_margin,
+                threshold_record=threshold_record,
+                cost_record={
+                    "cost_column": cost_info["cost_column"],
+                    "n_rows_cost_formula_checked": cost_info[
+                        "n_rows_cost_formula_checked"
+                    ],
+                    "n_rows_cost_formula_match": cost_info[
+                        "n_rows_cost_formula_match"
+                    ],
+                },
                 date_col=self.date_col,
                 geo_col=self.geo_col,
                 item_col=getattr(self, "item_col", None),
@@ -5822,7 +6220,21 @@ class CausalWorkflowOrchestrator:
         "peak_month": self.peak_months,
         "date_col": self.date_col,
         "population_col": getattr(scaler, "population_col", None),
-        "opt_threshold_roi": getattr(self, "opt_threshold_roi", None),
+        # The ROI threshold: of every treatment (`_by_treatment`; with a gross
+        # margin the formula, hence the value, depends on the treatment type)
+        # and as one number when all treatments share it (null otherwise).  A
+        # threshold is null when it differs by row (a threshold column, whose
+        # name is then in `_column`, or a gross margin column).
+        # Then where it comes from ("opt_threshold_roi", "opt_gross_margin" or
+        # "default"), the formula that turned the gross margin into it (null
+        # when the formulas differ by treatment) and the gross margin (a
+        # number or the name of its column).
+        "opt_threshold_roi": self.opt_threshold_roi,
+        "opt_threshold_roi_by_treatment": self.threshold_roi_by_treatment(),
+        "opt_threshold_roi_column": self.opt_threshold_roi_col,
+        "opt_threshold_roi_source": self.opt_threshold_roi_source,
+        "opt_threshold_roi_formula": self.opt_threshold_roi_formula,
+        "opt_gross_margin": self.opt_gross_margin,
         "optimization": self.optimize,
         "sensitivity_scope": getattr(self, "sensitivity_scope", ["total"]),
         # Consumed by the HTML report. Always emitted; the
@@ -5830,16 +6242,19 @@ class CausalWorkflowOrchestrator:
         "saturation_family": self.sat_family,
         "saturation_alpha": dict(self._alpha_hat),
         "simple_optimization": self.simple_optimization,
-        # The user's selection (`None` = derived from the saturation family),
-        # the derived value and whether it was forced to True (non-spend
-        # treatment); the HTML header shows them next to the value in force.
+        # The user's selection (`None` = derived from the saturation family)
+        # and the derived value; the HTML header shows them next to the value
+        # in force.
         "simple_optimization_requested": self.simple_optimization_requested,
         "simple_optimization_derived": self.simple_optimization_derived,
-        "simple_optimization_forced": self.simple_optimization_forced,
         "budget_increment": self.budget_increment,
         "budget_mode": self.budget_mode,
         "budget_reallocate": self.budget_reallocate,
         "threshold_roi_type": self.threshold_roi_type,
+        # Whether the caller set the two settings (otherwise they are the
+        # defaults of the treatment type).
+        "budget_mode_given": self.budget_mode_given,
+        "threshold_roi_type_given": self.threshold_roi_type_given,
         "opt_geos": self.opt_geos,
         "opt_items": self.opt_items,
     }

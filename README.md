@@ -276,11 +276,12 @@ in mind:
     `population_median_normalize_cols`. `standardize`,
     `population_standardize` and `min_max` shift the treatment and are rejected
     by Phase 0 with a `ValueError`.
-*   The saturation-aware budget optimizer (`optimize=True`) exists for
-    `treatment_types = "spend"` only. For a `percentage` treatment such as
-    `discount_rate`, Phases 0–3 still use the saturation curve, but Phase 4
-    runs the simple optimizer: the orchestrator forces
-    `simple_optimization=True` at construction and says so with a warning.
+*   The saturation-aware budget optimizer (`optimize=True`) serves every
+    treatment type. For a `percentage` treatment such as `discount_rate` it
+    counts the cost of the discount (`discount_cost`), keeps a row without
+    discount without one, and by default sets every discount where one more
+    unit of cost still earns the ROI threshold. See [Optimizing a non-spend
+    treatment](docs/advanced.md#optimizing-a-non-spend-treatment).
 
 --------------------------------------------------------------------------------
 
@@ -340,8 +341,9 @@ Three numbers answer most questions:
     (`step4_consolidated_results/graph/001_total/`; per region and product in
     `002_geo/` and `003_item/`).
 2.  **ROI vs. threshold** — incremental KPI ÷ spend, compared with
-    `opt_threshold_roi` (default `1.0`). Below the line, the money is better
-    spent elsewhere.
+    `opt_threshold_roi` (default `1.0`; or derived from your gross margin,
+    `opt_gross_margin`). Below the line, the money is better spent
+    elsewhere.
 3.  **Robustness value (RV)** — how strong an *unmeasured* confounder would
     have to be to explain the effect away (`graph/006_sensitivity/`, with
     `run_sensitivity=True`). Compare it with the benchmark covariate: if the RV
@@ -426,10 +428,15 @@ once per treatment and learner (`hparam_policy="global"`). Both are described in
 *   **Saturation DML (optional)** — Phase 0 estimates diminishing returns
     `f(T; alpha)` (`tanh`, `exp`, `log` or `power`) and the DML phases run on
     the transformed treatment. See [Saturation DML](docs/saturation.md).
-*   **Budget optimization** — a simple ROI-threshold optimizer or, for `spend`
-    treatments with saturation, a one-pass KKT allocation under a fixed budget
-    or an ROI target. See
-    [Saturation-aware optimization](docs/saturation.md#saturation-aware-optimization).
+*   **Budget optimization** — a simple ROI-threshold optimizer or, with
+    saturation, a one-pass KKT allocation under a fixed budget or an ROI
+    target, for spend, impressions, price and percentage treatments alike.
+    The threshold is an ROI (`opt_threshold_roi`) or your gross margin
+    (`opt_gross_margin`), in which case the optimizer maximizes the
+    incremental gross profit; each is one number or one column with a value
+    per row. See
+    [Saturation-aware optimization](docs/saturation.md#saturation-aware-optimization)
+    and [Gross margin](docs/advanced.md#gross-margin-opt_gross_margin).
 *   **Safe business-unit scaling** — population- and median-based normalization
     with exact descaling, so KPI and ROI come back in real-world units.
 *   **Priors for Bayesian MMM** — fitted Normal / LogNormal / Beta parameters of

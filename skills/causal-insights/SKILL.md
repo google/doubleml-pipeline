@@ -36,7 +36,7 @@ from the run's outputs, say so explicitly and name the exact pipeline setting
 
 Step | File in `<output_dir>` | What to extract
 :--- | :--------------------- | :--------------
-1 | `metadata.json` | `outcome_col`, `treatment_cols`, `treatment_types`, `treatment_spend_cols`, `x_cols_list`, `covariates_for_cate_list`, `geo_col`, `item_col`, `date_col`, `opt_threshold_roi` (`threshold_roi`), `saturation_family`, `saturation_phase0`, `phase4_optimization`, `cluster_dml`.
+1 | `metadata.json` | `outcome_col`, `treatment_cols`, `treatment_types`, `treatment_spend_cols`, `x_cols_list`, `covariates_for_cate_list`, `geo_col`, `item_col`, `date_col`, `opt_threshold_roi_by_treatment` (the ROI threshold of each treatment), `opt_threshold_roi_source`, `opt_threshold_roi_column`, `opt_gross_margin`, `budget_mode`, `threshold_roi_type`, `saturation_family`, `saturation_phase0`, `phase4_optimization`, `cluster_dml`.
 2 | `step4_consolidated_results/consolidated_1a_full_df.csv` | Row-level panel + `estimated_incremental_KPI_<d>`, `_2.5%`, `_97.5%`, `roi_amount_based_<d>`, and (saturation optimizer only) `optimized_<d>_spend` / `optimized_incremental_KPI_<d>`. Aggregate all overall, segment, calendar, and driver slices from this table.
 3 | `step4_consolidated_results/graph/004_cate/cate_coef_dict_pooling.csv` | Pooled `model == "median"` row `cate_pvalue_dict` for Bonferroni-adjusted heterogeneity grades (`strong`, `weak`, `none`).
 4 | `step4_consolidated_results/consolidated_3a_detail.csv` | Phase 3 repetition stability (`total_estimated_incremental_KPI` sign consistency and CV across `n_reps`).
@@ -66,10 +66,19 @@ calculation errors:
     `consolidated_1a_full_df.csv` by dividing `incremental_kpi` (and its ordered
     95% bounds) by `df[treatment_spend_cols[d]].sum()` when spend is mapped
     (otherwise report `effect_per_unit` and its 95% interval). Compare
-    `[roi_low, roi_high]` against `opt_threshold_roi`: `roi_high <
+    `[roi_low, roi_high]` against the threshold of **that treatment**,
+    `threshold_roi = threshold_for(meta, d)`
+    (`metadata["opt_threshold_roi_by_treatment"][d]`): `roi_high <
     threshold_roi` -> `not_worth_investing`; `roi_low > threshold_roi` ->
-    `worth_investing`; straddling -> `undetermined` (omit verdict if
-    `opt_threshold_roi` is `null` or no spend column exists). A `price`
+    `worth_investing`; straddling -> `undetermined`. When the threshold comes
+    from a gross margin (`opt_threshold_roi_source == "opt_gross_margin"`) it
+    differs by treatment type (`1 / m` for `spend` / `impressions`,
+    `(1 - m) / m` for `price` / `percentage`), so never apply the threshold
+    of one treatment to another. Omit the verdict if that threshold is
+    `null` (a threshold column or a gross margin column gives one threshold
+    per row: quote
+    `threshold_roi`, `threshold_roi_min` and `threshold_roi_max` of
+    `optimization_metrics.csv` instead) or no spend column exists. A `price`
     treatment is estimated as a **gap** `benchmark price - price` (its column
     is named `<price>_gap`; `metadata["price_benchmarks"][d]` gives the
     benchmark, the benchmark column and the investment column), so
@@ -91,11 +100,18 @@ calculation errors:
     user explicitly asks to audit synthetic recovery. Exclude
     `cluster_dml.derived_columns` (`cluster_date_block`) from driver analyses.
 
-**Allowed manual arithmetic & multi-run rule:** Break-even gross margin `1 /
-roi_on_spend` when `outcome_col` represents gross revenue, and rescaling
+**Allowed manual arithmetic & multi-run rule:** Break-even gross margin when
+`outcome_col` represents revenue, by treatment type
+(`break_even_gross_margin`): `1 / roi_on_spend` for `spend` / `impressions`
+(no margin below 100% breaks even when `roi_on_spend < 1`) and
+`1 / (1 + roi_on_spend)` for `price` / `percentage` — the cost of a price cut
+is revenue that was never collected, so it costs only the margin that revenue
+would have carried. Rescaling
 `effect_per_unit` to natural units (e.g., dividing by `100` when
-`treatment_types[d] == "percentage"` stored on `[0, 1]` to report per 1
-percentage point). Never invent margins or benchmarks (ask the user instead),
+`treatment_types[d] == "percentage"` stored on `[0, 1)` to report per 1
+percentage point). When the run has `opt_gross_margin`, report the
+`incremental_gross_profit_<d>` columns it wrote rather than recomputing them.
+Never invent margins or benchmarks (ask the user instead),
 and never extrapolate outside observed support. Across multiple `output_dir`
 runs estimated separately, compare side by side only when `outcome_col` matches,
 and **never** sum `incremental_kpi` across runs. Speak in plain domain terms
@@ -113,8 +129,9 @@ review, execute all applicable steps and follow
 1.  **Frame the run:** Read `metadata.json` and inspect date frequency (`daily`,
     `weekly`, `monthly`), row count, active entity axes (`geo_col`, `item_col`),
     treatments (`treatment_cols`, `treatment_types`, `treatment_spend_cols`),
-    confounders (`x_cols_list`), `covariates_for_cate_list`,
-    `opt_threshold_roi`, `cluster_dml`, and Phase 0 / Phase 4 flags.
+    confounders (`x_cols_list`), `covariates_for_cate_list`, the ROI
+    threshold of each treatment and where it comes from, `cluster_dml`, and
+    Phase 0 / Phase 4 flags.
 2.  **Headline causal impact:** Summarize total `spend` (or treatment volume)
     and treated row count (**Fact:**), then `incremental_kpi` with 95% interval,
     `roi_on_spend` (or rescaled `effect_per_unit`), `share_of_outcome`,
@@ -142,14 +159,62 @@ review, execute all applicable steps and follow
     that segment's raw data (`gap_in_row_sd`, `ratio_to_overall`,
     `treated_share`, and treated `p25/p50/p75`) before interpreting.
 7.  **How should allocation move? (Optimization):** When `007_optimization/`
-    exists, report historical vs. optimized spend, incremental KPI, and ROI
+    exists, first read `budget_mode`, `threshold_roi_type`, `cost_function`
+    and `threshold_roi` from `optimization_metrics.csv` and describe the plan
+    as [Reading the Optimization by Its Settings](#reading-the-optimization-by-its-settings)
+    says. Then report historical vs. optimized cost, incremental KPI, and ROI
     (total, by `geo_col` / `item_col`, and yearly from
-    `optimization_yearly_summary.csv`), row counts shifted (`increased`,
-    `reduced`, `cut_to_zero`), reconciliation with `optimization_metrics.csv`,
-    and optimizer assumptions/warnings. Never design custom allocations, scale
-    to unmodeled budgets, or shift budget across treatments or runs. If absent,
-    note that optimization requires a single-treatment run with `optimize=True`,
-    `date_col`, and spend mapping.
+    `optimization_yearly_summary.csv`), with a gross margin the incremental
+    gross profit before and after, row counts shifted (`increased`,
+    `reduced`, `cut_to_zero`, and not moved), reconciliation with
+    `optimization_metrics.csv`, and optimizer assumptions/warnings. Never
+    design custom allocations, scale to unmodeled budgets, or shift budget
+    across treatments or runs. If absent, note that optimization requires a
+    single-treatment run with `optimize=True`, `date_col`, and spend mapping.
+
+--------------------------------------------------------------------------------
+
+## Reading the Optimization by Its Settings
+
+The same numbers mean different things under different settings. Read the
+settings from the `all` / `all` row of `optimization_metrics.csv` (or
+`metadata["phase4_optimization"][d]`) and use the matching description.
+
+`budget_mode` | `threshold_roi_type` | What the optimized plan is
+:------------ | :------------------- | :-------------------------
+`fixed` | `average` | The budget (`budget` = actual cost x (1 + `budget_increment`)) is re-distributed across rows to earn the most incremental KPI, and the ROI of every funded row stays `>= threshold_roi`.
+`fixed` | `marginal` | The budget is re-distributed across rows to earn the most incremental gross profit, and a row is funded only while the return of its **last** unit of cost is `>= threshold_roi`. With one threshold per row (a threshold column or a gross margin column) a row with a higher margin gets more of the budget.
+`roi_target` | `average` | There is no budget. Every row gets the largest treatment at which its ROI is still `>= threshold_roi` (or its historical cap). The total cost is a result: it can be above or below the actual cost.
+`roi_target` | `marginal` | There is no budget. Every row gets the treatment at which the return of its last unit of cost equals `threshold_roi` (or its historical cap): the largest incremental gross profit of every row.
+
+-   **Columns:** `allocated_cost` is what the plan costs. Under `fixed`,
+    `unspent_budget` = `budget` - `allocated_cost` is budget that no row could
+    use within its caps, and `marginal_roi_at_optimum` is the smallest return
+    of the last unit of cost among the funded rows (under `average`, or with
+    one threshold for all rows, the funded rows below their caps share it
+    when the budget is used up). Under `roi_target`, `budget`,
+    `unspent_budget` and `marginal_roi_at_optimum` are empty: do not report a
+    budget.
+-   **Defaults:** `spend` / `impressions` default to `fixed` + `average`,
+    `price` / `percentage` to `roi_target` + `marginal`, and a gross margin
+    makes the type `marginal`. Say which settings were in force; never
+    describe an `roi_target` plan as a re-allocation of a fixed budget.
+-   **Simple optimizer** (`simple_optimization` or the linear fallback): rows
+    whose ROI is below `threshold_roi` are cut to zero; nothing is
+    re-distributed.
+-   **Cost of a non-`spend` treatment:** the optimizer counts money, so the
+    cost columns are the treatment converted by `cost_function`:
+    `fixed_unit_cost` (cost = the row's own unit cost x treatment; unit cost
+    = actual cost / actual treatment) or `sales_coupled` (a price cut on all
+    revenue of the row: cost = revenue under the treatment x d / (1 - d), so
+    the cost moves with the revenue the cut itself creates). Name the
+    function when quoting optimized cost or ROI.
+-   **Rows the optimizer does not move:** with a non-`spend` treatment a row
+    whose actual treatment or actual cost is `0` keeps its actual value
+    (`n_rows_fixed_zero_treatment`, `n_rows_fixed_no_cost`), because the data
+    do not say what a treatment there would cost. Report them as "not
+    optimized", never as "judged optimal", and never say the plan starts a
+    treatment on a row that had none.
 
 --------------------------------------------------------------------------------
 
@@ -167,7 +232,10 @@ review, execute all applicable steps and follow
     `not_worth_investing` justifies **cutting/stopping**; `undetermined` calls
     for a controlled test. Scaling budget *up* requires marginal returns from an
     active saturation curve or KKT `optimization`. Under saturation, per-unit
-    effect naturally falls at higher spend along diminishing returns.
+    effect naturally falls at higher spend along diminishing returns. The
+    optimizer applies `threshold_roi` to the quantity `threshold_roi_type`
+    names: under `marginal`, an average `roi_on_spend` above the threshold
+    does not show that the last unit of cost pays.
 -   **Column Role (`cate_covariate` | `confounder` | `unused`) & Constant-Effect
     Runs:** Per-unit treatment effects vary **only** through
     `covariates_for_cate_list`. If `covariates_for_cate_list` is empty, per-unit
@@ -195,7 +263,7 @@ Check | Required Action
 **Driver evidence** | Claim a covariate shifts per-unit response only when CATE grade is `strong` (quote verbatim, e.g., `strong (p=0.0022)`). Treat `weak` as a lead to validate and `none` as no modeled heterogeneity.
 **Plausibility & support** | Flag `< 30` treated rows (`low_sample`) as directional only. If `incremental_kpi_exceeds_outcome`, `kpi_without_spend`, or `negative_spend` fires, treat that slice's estimate as unreliable and inspect raw segment profiles.
 **Model & Phase 0** | Caveat high repetition CV (`> 0.3`), mixed repetition signs, `robustness_value <= max(benchmark_cf_d, benchmark_cf_y)` (passing rules out confounders only up to the strongest observed `x_col`), few clusters (`< 30` in `cluster_dml.messages`), or Phase 0 warnings (`1se_fail`, `diag1_fired`, `diag2_fired`, low `r_T`, `fallback_half_saturation_T_used`).
-**Optimizer discipline** | Frame `optimization` strictly as a retrospective model-implied proposal (no carryover/adstock, point-estimate CATE, no 95% interval). State whether Phase 4 ran `saturation`, `simple`, or `linear_fallback`, warn if `kpi_after > 2.0 * kpi_before` (upper bound from cutting low-scored rows), if `kpi_before <= 0 < kpi_after`, or if `> 30%` of active units are cut to zero, and ask about operational floors/contracts.
+**Optimizer discipline** | Frame `optimization` strictly as a retrospective model-implied proposal (no carryover/adstock, point-estimate CATE, no 95% interval). State whether Phase 4 ran `saturation`, `simple`, or `linear_fallback`, the `budget_mode`, `threshold_roi_type` and `cost_function` in force, and how many rows were not moved; warn if `kpi_after > 2.0 * kpi_before` (upper bound from cutting low-scored rows), if `kpi_before <= 0 < kpi_after`, or if `> 30%` of active units are cut to zero, and ask about operational floors/contracts.
 
 --------------------------------------------------------------------------------
 

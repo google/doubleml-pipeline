@@ -657,24 +657,33 @@ class SolverPropertiesTest(unittest.TestCase):
               / t_star[funded]
           )
           self.assertTrue(np.all(roi >= r - 1e-7), (family, r, roi.min()))
-          # Budget spent when the caps do not absorb it.
-          if float(res.t_bar_eff[theta > 0].sum()) > k:
-            self.assertLessEqual(abs(float(t_star.sum()) - k), 1e-8 * k)
-            self.assertGreater(res.marginal_roi_at_optimum, 0.0)
-          else:
-            self.assertEqual(res.marginal_roi_at_optimum, 0.0)
-          # KKT: theta fbar'(T*) = mu* on interior units.
+          # The marginal ROI at the optimum is the smallest marginal ROI among
+          # the funded units.
+          mroi = theta * saturation.normalized_derivative(
+              t_star, family, alpha, _T_REF
+          )
           mu = res.marginal_roi_at_optimum
+          self.assertAlmostEqual(
+              mu, float(mroi[(theta > 0) & (t_star > 0.0)].min()), places=12
+          )
+          self.assertGreater(mu, 0.0)
           interior = (
               (theta > 0)
               & (t_star > 1e-7)
               & (t_star < res.t_bar_eff - 1e-7 * np.maximum(res.t_bar_eff, 1.0))
           )
-          if mu > 0 and np.any(interior):
-            mroi = theta[interior] * saturation.normalized_derivative(
-                t_star[interior], family, alpha, _T_REF
+          if float(res.t_bar_eff[theta > 0].sum()) > k:
+            # The caps do not absorb the budget: it is spent, and the units
+            # below their caps share that marginal ROI (KKT: theta fbar'(T*) =
+            # mu*).
+            self.assertLessEqual(abs(float(t_star.sum()) - k), 1e-8 * k)
+            self.assertTrue(interior.any())
+            self.assertLess(
+                float(np.max(np.abs(mroi[interior] - mu) / mu)), 1e-6
             )
-            self.assertLess(float(np.max(np.abs(mroi - mu) / mu)), 1e-6)
+          else:
+            # The caps absorb the budget: every funded unit sits at its cap.
+            self.assertFalse(interior.any())
           # Unspent budget bookkeeping.
           self.assertAlmostEqual(res.unspent_budget, k - float(t_star.sum()))
           self.assertEqual(
@@ -742,7 +751,7 @@ class SolverPropertiesTest(unittest.TestCase):
         )
         want = np.where(theta > 0, np.minimum(t_bar, res.t_roi_cap), 0.0)
         np.testing.assert_allclose(res.allocation, want)
-        self.assertAlmostEqual(res.k_out, float(want.sum()))
+        self.assertAlmostEqual(res.allocated_cost, float(want.sum()))
         self.assertTrue(np.isnan(res.budget_k))
         self.assertTrue(np.isnan(res.unspent_budget))
         self.assertTrue(np.isnan(res.marginal_roi_at_optimum))
@@ -910,7 +919,38 @@ class SolverPropertiesTest(unittest.TestCase):
     # With budget_reallocate=True, K' = K = 2.0 (including negative unit's 1.0).
     self.assertAlmostEqual(res.budget_k, 2.0)
     self.assertAlmostEqual(res.budget_k_prime, 2.0)
-    self.assertAlmostEqual(res.k_out, 2.0, places=7)
+    self.assertAlmostEqual(res.allocated_cost, 2.0, places=7)
+
+  def test_a_treatment_next_to_zero_is_not_funded(self):
+    """``marginal_roi_at_optimum`` ignores a unit whose treatment is noise.
+
+    The ``power`` family gives every unit with a positive effect a positive
+    treatment.  The third unit has an effect of almost 0, so its treatment is
+    far below one billionth of its support cap: it does not count as funded.
+    """
+    theta = np.array([40.0, 30.0, 1e-9])
+    t_actual = np.array([2.0, 2.0, 2.0])
+    t_bar = np.array([4.0, 4.0, 4.0])
+    r = np.array([1.5, 2.0, 1.5])
+    for roi_type in ("average", "marginal"):
+      with self.subTest(threshold_roi_type=roi_type):
+        res = optimization.allocate_saturation_budget(
+            "power", 0.9, theta, t_actual, t_bar, threshold_roi=r,
+            t_ref=_T_REF, budget_mode="fixed", budget_increment=0.0,
+            budget_reallocate=True, threshold_roi_type=roi_type,
+            treatment_type="spend",
+        )
+        self.assertGreater(res.allocation[2], 0.0)
+        self.assertLess(res.allocation[2], 1e-9 * t_bar[2])
+        mroi = theta * saturation.normalized_derivative(
+            res.allocation, "power", 0.9, _T_REF
+        )
+        self.assertAlmostEqual(
+            res.marginal_roi_at_optimum, float(mroi[:2].min()), places=12
+        )
+        # The threshold of a unit is well below what its last unit of cost
+        # earns: the budget binds before any threshold does.
+        self.assertGreater(res.marginal_roi_at_optimum, float(r.max()))
 
 
 class WorkedExampleTest(unittest.TestCase):
@@ -941,7 +981,7 @@ class WorkedExampleTest(unittest.TestCase):
     np.testing.assert_allclose(np.round(res.allocation, 2), [1.54, 0.46])
     kpi = float(np.sum(theta * (1 - np.exp(-res.allocation))))
     self.assertAlmostEqual(kpi, 9.70, places=2)
-    self.assertAlmostEqual(res.k_out, 2.0, places=9)
+    self.assertAlmostEqual(res.allocated_cost, 2.0, places=9)
     self.assertEqual(res.n_units_capped_by_roi, 1)
     self.assertTrue(res.capped_by_roi[1])
     # Every funded unit meets ROI >= 4.
@@ -1115,7 +1155,7 @@ class ThresholdRoiTypeTest(unittest.TestCase):
             budget_mode="roi_target",
         )
         self.assertTrue(np.all(t_star <= average.allocation + 1e-12))
-        self.assertLess(res.k_out, average.k_out)
+        self.assertLess(res.allocated_cost, average.allocated_cost)
         self.assertGreater(
             float(profit.sum()),
             float(
@@ -1169,14 +1209,19 @@ class ThresholdRoiTypeTest(unittest.TestCase):
               budget_mode="roi_target",
               threshold_roi_type="marginal",
           )
-          if no_budget.k_out <= k:
+          if no_budget.allocated_cost <= k:
             # The budget does not bind: the allocation of roi_target.
             regimes.add("threshold")
             np.testing.assert_allclose(
                 t_star, no_budget.allocation, rtol=1e-9, atol=1e-12
             )
-            self.assertEqual(res.marginal_roi_at_optimum, 0.0)
-            self.assertAlmostEqual(res.unspent_budget, k - no_budget.k_out)
+            # A unit on its ROI cap earns exactly r on its last unit of spend:
+            # the smallest marginal ROI among the funded units.
+            self.assertTrue(np.any(res.capped_by_roi & funded))
+            self.assertAlmostEqual(res.marginal_roi_at_optimum, r, places=12)
+            self.assertAlmostEqual(
+                res.unspent_budget, k - no_budget.allocated_cost
+            )
           else:
             # The budget binds at mu* > r, where the threshold is idle: the
             # allocation of r = 0.
@@ -1261,36 +1306,46 @@ class ThresholdRoiTypeTest(unittest.TestCase):
           )
           self.assertLessEqual(profit_average, profit + 1e-6)
 
-  def test_fixed_marginal_without_reallocation_truncates_at_the_cap(self):
-    """budget_reallocate=False: ``min(T^(1), T^r)`` with the marginal cap."""
+  def test_fixed_marginal_without_reallocation_only_changes_the_budget(self):
+    """budget_reallocate=False: the same single solve, within ``K_+``."""
     rng = np.random.default_rng(6)
     r = 0.6
     for family, alpha in _FAMILIES:
       with self.subTest(family=family):
         theta, t_actual, t_bar = _random_problem(rng)
-        res = optimization.allocate_saturation_budget(
-            family,
-            alpha,
-            theta,
-            t_actual,
-            t_bar,
+        kwargs = dict(
             threshold_roi=r,
             t_ref=_T_REF,
             budget_mode="fixed",
-            budget_reallocate=False,
             threshold_roi_type="marginal",
         )
+        res = optimization.allocate_saturation_budget(
+            family, alpha, theta, t_actual, t_bar, budget_reallocate=False,
+            **kwargs,
+        )
         k_plus = float(t_actual[theta > 0].sum())
+        self.assertAlmostEqual(res.budget_k, float(t_actual.sum()))
         self.assertAlmostEqual(res.budget_k_prime, k_plus)
+        # K_+ is the budget of the problem in which the units of a negative
+        # effect have no actual spend.
+        want = optimization.allocate_saturation_budget(
+            family, alpha, theta, np.where(theta > 0, t_actual, 0.0), t_bar,
+            budget_reallocate=True, **kwargs,
+        )
+        np.testing.assert_allclose(
+            res.allocation, want.allocation, rtol=1e-9, atol=1e-12
+        )
+        # With one threshold for all units this is also the allocation
+        # without the threshold, cut at the marginal cap of every unit.
         first = saturation.solve_budget_allocation(
             family, alpha, theta, k_plus, t_bar, t_ref=_T_REF
         )
-        want = np.minimum(
+        cut = np.minimum(
             first.allocation,
             saturation.marginal_roi_cap(family, alpha, theta, r, t_ref=_T_REF),
         )
-        want[theta <= 0] = 0.0
-        np.testing.assert_allclose(res.allocation, want, rtol=1e-9, atol=1e-12)
+        cut[theta <= 0] = 0.0
+        np.testing.assert_allclose(res.allocation, cut, rtol=1e-9, atol=1e-12)
         self.assertGreaterEqual(res.unspent_budget, -1e-9)
 
   def test_default_type_is_average(self):
@@ -1350,13 +1405,14 @@ class ThresholdRoiTypeTest(unittest.TestCase):
         threshold_roi_type="marginal",
     )
     # 10 e^-T = 4 and 5 e^-T = 4: T = (ln 2.5, ln 1.25) = (0.92, 0.22).  The
-    # next unit of spend would earn less than 4, so 0.86 of K stays unspent.
+    # next unit of spend would earn less than 4, so 0.86 of K stays unspent,
+    # and the marginal ROI at the optimum is the threshold.
     np.testing.assert_allclose(
         marginal.allocation, [np.log(2.5), np.log(1.25)], rtol=1e-9
     )
-    self.assertAlmostEqual(marginal.k_out, 1.14, places=2)
+    self.assertAlmostEqual(marginal.allocated_cost, 1.14, places=2)
     self.assertAlmostEqual(marginal.unspent_budget, 0.86, places=2)
-    self.assertEqual(marginal.marginal_roi_at_optimum, 0.0)
+    self.assertAlmostEqual(marginal.marginal_roi_at_optimum, 4.0, places=12)
     self.assertEqual(marginal.n_units_capped_by_roi, 2)
     kpi = float(np.sum(theta * (1 - np.exp(-marginal.allocation))))
     self.assertAlmostEqual(kpi, 7.0, places=9)
@@ -1373,8 +1429,261 @@ class ThresholdRoiTypeTest(unittest.TestCase):
         budget_mode="fixed",
     )
     kpi_average = float(np.sum(theta * (1 - np.exp(-average.allocation))))
-    self.assertAlmostEqual(kpi - 4.0 * marginal.k_out, 2.44, places=2)
-    self.assertAlmostEqual(kpi_average - 4.0 * average.k_out, 1.70, places=2)
+    self.assertAlmostEqual(kpi - 4.0 * marginal.allocated_cost, 2.44, places=2)
+    self.assertAlmostEqual(
+        kpi_average - 4.0 * average.allocated_cost, 1.70, places=2
+    )
+
+
+class ThresholdPerUnitBudgetTest(unittest.TestCase):
+  """``fixed`` x ``"marginal"`` with a threshold per unit: the gross profit.
+
+  The threshold ``r_t`` of a unit is the break-even ROI of the gross margin
+  ``m_t = optimization.margin_from_threshold(r_t, treatment_type)``, so the
+  incremental gross profit of the unit is ``m_t (theta_t fbar(T_t) - r_t
+  C_t)`` with its cost ``C_t``.
+  """
+
+  def _gross_profit(
+      self, family, alpha, theta, allocation, r, ttype, cost=1.0, t_ref=_T_REF
+  ):
+    kpi = theta * saturation.normalized_saturation(
+        allocation, family, alpha, t_ref
+    )
+    return float(
+        np.sum(
+            optimization.incremental_gross_profit(
+                kpi,
+                cost * allocation,
+                optimization.margin_from_threshold(r, ttype),
+                ttype,
+            )
+        )
+    )
+
+  def test_two_row_example(self):
+    """Rows A / B with margins of 50% / 25%: the budget moves to row A."""
+    # Both rows: the same curve (an effect of 1,000 at T_ref = 100) and an
+    # actual cost of 100, so the budget is 200.
+    theta = np.array([1000.0, 1000.0])
+    t_actual = np.array([100.0, 100.0])
+    margin = np.array([0.5, 0.25])
+    for ttype, cost, allocation, profit, profit_average in (
+        ("spend", None, [134.66, 65.34], 574.96, 550.0),
+        ("percentage", np.ones(2), [140.73, 59.27], 659.39, 625.0),
+    ):
+      with self.subTest(treatment_type=ttype):
+        r = optimization.threshold_from_margin(margin, ttype)
+        kwargs = dict(
+            threshold_roi=r,
+            t_ref=100.0,
+            budget_mode="fixed",
+            unit_cost=cost,
+            treatment_type=ttype,
+        )
+        res = optimization.allocate_saturation_budget(
+            "exp", 0.01, theta, t_actual, 300.0,
+            threshold_roi_type="marginal", **kwargs,
+        )
+        np.testing.assert_allclose(res.allocation, allocation, atol=0.005)
+        self.assertAlmostEqual(res.allocated_cost, 200.0, places=6)
+        self.assertAlmostEqual(
+            self._gross_profit(
+                "exp", 0.01, theta, res.allocation, r, ttype, t_ref=100.0
+            ),
+            profit,
+            places=2,
+        )
+        # KKT: the marginal ROI of row t is r_t + nu / m_t, with one nu.
+        mroi = theta * saturation.normalized_derivative(
+            res.allocation, "exp", 0.01, 100.0
+        )
+        nu = margin * (mroi - r)
+        self.assertAlmostEqual(nu[0], nu[1], places=6)
+        self.assertGreater(nu[0], 0.0)
+        # The smallest marginal ROI among the funded rows is that of row A.
+        self.assertAlmostEqual(res.marginal_roi_at_optimum, mroi[0], places=12)
+        self.assertLess(mroi[0], mroi[1])
+        # "average": one marginal ROI for both rows, so 100 each, for a
+        # smaller gross profit.
+        average = optimization.allocate_saturation_budget(
+            "exp", 0.01, theta, t_actual, 300.0, **kwargs
+        )
+        np.testing.assert_allclose(
+            average.allocation, [100.0, 100.0], rtol=1e-6
+        )
+        self.assertAlmostEqual(
+            self._gross_profit(
+                "exp", 0.01, theta, average.allocation, r, ttype, t_ref=100.0
+            ),
+            profit_average,
+            places=2,
+        )
+
+  def test_one_threshold_for_all_units_is_one_marginal_roi(self):
+    """Equal thresholds: the allocation of that threshold given as a number."""
+    rng = np.random.default_rng(8)
+    for family, alpha in _FAMILIES:
+      for reallocate in (True, False):
+        with self.subTest(family=family, budget_reallocate=reallocate):
+          theta, t_actual, t_bar = _random_problem(rng)
+          kwargs = dict(
+              t_ref=_T_REF,
+              budget_mode="fixed",
+              budget_reallocate=reallocate,
+              threshold_roi_type="marginal",
+          )
+          number = optimization.allocate_saturation_budget(
+              family, alpha, theta, t_actual, t_bar, threshold_roi=0.3,
+              **kwargs,
+          )
+          rows = optimization.allocate_saturation_budget(
+              family, alpha, theta, t_actual, t_bar,
+              threshold_roi=np.full(theta.size, 0.3), **kwargs,
+          )
+          np.testing.assert_allclose(
+              rows.allocation, number.allocation, rtol=1e-9, atol=1e-12
+          )
+          self.assertAlmostEqual(
+              rows.marginal_roi_at_optimum,
+              number.marginal_roi_at_optimum,
+              places=9,
+          )
+
+  def test_maximizes_the_gross_profit_within_the_budget(self):
+    """The KKT condition holds, and one common marginal ROI earns no more."""
+    rng = np.random.default_rng(9)
+    gains = []
+    for ttype in ("spend", "percentage"):
+      for family, alpha in _FAMILIES:
+        for with_cost in (False, True):
+          for increment, reallocate in ((0.0, True), (-0.4, False)):
+            with self.subTest(
+                treatment_type=ttype,
+                family=family,
+                unit_cost=with_cost,
+                b=increment,
+            ):
+              theta, t_actual, t_bar = _random_problem(rng)
+              # Effects well above the thresholds: the budget binds.
+              theta = 30.0 * theta
+              cost = rng.uniform(0.2, 5.0, size=theta.size)
+              margin = rng.uniform(0.15, 0.7, size=theta.size)
+              r = optimization.threshold_from_margin(margin, ttype)
+              unit_cost = cost if with_cost else None
+              money = cost if with_cost else np.ones(theta.size)
+              res = optimization.allocate_saturation_budget(
+                  family, alpha, theta, t_actual, t_bar, threshold_roi=r,
+                  t_ref=_T_REF, budget_mode="fixed",
+                  budget_increment=increment, budget_reallocate=reallocate,
+                  threshold_roi_type="marginal", unit_cost=unit_cost,
+                  treatment_type=ttype,
+              )
+              t_star = res.allocation
+              positive = theta > 0
+              # K with budget_reallocate, K_+ (the units of a positive effect
+              # only) without it.
+              base = money * t_actual
+              budget = (1.0 + increment) * float(
+                  (base if reallocate else base[positive]).sum()
+              )
+              self.assertAlmostEqual(res.budget_k_prime, budget)
+              self.assertLessEqual(res.allocated_cost, budget * (1 + 1e-9))
+              self.assertTrue(np.all(t_star[~positive] == 0.0))
+              self.assertTrue(np.all(t_star <= t_bar * (1 + 1e-12)))
+              # Every funded unit keeps a marginal ROI of r_t or more.
+              mroi = (
+                  theta
+                  * saturation.normalized_derivative(
+                      t_star, family, alpha, _T_REF
+                  )
+                  / money
+              )
+              funded = positive & (t_star > 0.0)
+              self.assertTrue(np.all(mroi[funded] >= r[funded] * (1 - 1e-7)))
+              self.assertAlmostEqual(
+                  res.marginal_roi_at_optimum, float(mroi[funded].min()),
+                  places=12,
+              )
+              # KKT: m_t (marginal ROI_t - r_t) is one nu >= 0 on the funded
+              # units below their support cap, and at least nu on a unit at
+              # its support cap.
+              nu_t = margin * (mroi - r)
+              below_cap = funded & (t_star < t_bar * (1 - 1e-7))
+              self.assertTrue(below_cap.any())
+              nu = float(np.median(nu_t[below_cap]))
+              tol = 1e-5 * max(nu, 1.0)
+              self.assertGreaterEqual(nu, -tol)
+              np.testing.assert_allclose(nu_t[below_cap], nu, atol=tol)
+              self.assertTrue(np.all(nu_t[funded & ~below_cap] >= nu - tol))
+              # One common marginal ROI within the same budget and caps (the
+              # allocation of "marginal" before thresholds per unit moved the
+              # budget) earns no more gross profit.
+              common = saturation.solve_budget_allocation(
+                  family, alpha, theta, budget, res.t_bar_eff, t_ref=_T_REF,
+                  unit_cost=unit_cost,
+              ).allocation
+              profit = self._gross_profit(
+                  family, alpha, theta, t_star, r, ttype, cost=money
+              )
+              profit_common = self._gross_profit(
+                  family, alpha, theta, common, r, ttype, cost=money
+              )
+              self.assertGreaterEqual(
+                  profit, profit_common - 1e-7 * abs(profit_common)
+              )
+              gains.append(profit / profit_common - 1.0)
+    # Where the budget binds, the thresholds per unit move it.
+    self.assertGreater(max(gains), 1e-3)
+
+  def test_two_units_beat_every_feasible_grid_point(self):
+    """No feasible point of a dense grid earns a higher gross profit."""
+    theta = np.array([60.0, 45.0])
+    t_actual = np.array([1.0, 1.5])  # K = 2.5
+    t_bar = np.array([4.0, 3.0])
+    r = np.array([1.5, 4.0])
+    steps = np.linspace(0.0, 1.0, 801)
+    grid_1, grid_2 = np.meshgrid(
+        steps * t_bar[0], steps * t_bar[1], indexing="ij"
+    )
+    feasible = grid_1 + grid_2 <= t_actual.sum()
+    for ttype in ("spend", "percentage"):
+      margin = optimization.margin_from_threshold(r, ttype)
+      for family, alpha in _FAMILIES:
+        with self.subTest(treatment_type=ttype, family=family):
+          on_grid = margin[0] * _unit_profit(
+              family, alpha, theta[0], grid_1, r[0]
+          ) + margin[1] * _unit_profit(family, alpha, theta[1], grid_2, r[1])
+          res = optimization.allocate_saturation_budget(
+              family, alpha, theta, t_actual, t_bar, threshold_roi=r,
+              t_ref=_T_REF, budget_mode="fixed",
+              threshold_roi_type="marginal", treatment_type=ttype,
+          )
+          self.assertLessEqual(res.allocated_cost, 2.5 * (1 + 1e-9))
+          profit = self._gross_profit(
+              family, alpha, theta, res.allocation, r, ttype
+          )
+          self.assertGreaterEqual(profit, float(on_grid[feasible].max()) - 1e-6)
+
+  def test_thresholds_that_differ_must_be_positive(self):
+    """A threshold of 0 has no break-even margin to weigh the unit with."""
+    args = ("exp", 1.0, np.array([5.0, 5.0]), np.array([1.0, 1.0]), 10.0)
+    with self.assertRaisesRegex(ValueError, "threshold > 0 on every unit"):
+      optimization.allocate_saturation_budget(
+          *args, threshold_roi=np.array([0.0, 4.0]), budget_mode="fixed",
+          threshold_roi_type="marginal",
+      )
+    # "average" has no such weight, and a threshold of 0 on every unit is
+    # one threshold: both keep working.
+    average = optimization.allocate_saturation_budget(
+        *args, threshold_roi=np.array([0.0, 4.0]), budget_mode="fixed"
+    )
+    self.assertAlmostEqual(average.allocated_cost, 2.0, places=6)
+    zero = optimization.allocate_saturation_budget(
+        *args, threshold_roi=np.zeros(2), budget_mode="fixed",
+        threshold_roi_type="marginal",
+    )
+    np.testing.assert_allclose(zero.allocation, [1.0, 1.0], rtol=1e-6)
 
 
 class BudgetTest(unittest.TestCase):
@@ -1469,8 +1778,8 @@ class OptimizeSaturationFrameTest(unittest.TestCase):
     for col in (
         "budget_mode",
         "budget_reallocate",
-        "K",
-        "K_out",
+        "budget",
+        "allocated_cost",
         "unspent_budget",
         "marginal_roi_at_optimum",
         "n_units",
@@ -1482,9 +1791,13 @@ class OptimizeSaturationFrameTest(unittest.TestCase):
         (metrics["target_geo"] == "all") & (metrics["target_item"] == "all")
     ].iloc[0]
     self.assertEqual(total["budget_mode"], "fixed")
-    self.assertAlmostEqual(total["K"], df["spend"].sum())
-    self.assertAlmostEqual(total["K_out"], out["optimized_spend"].sum())
-    self.assertAlmostEqual(total["unspent_budget"], total["K"] - total["K_out"])
+    self.assertAlmostEqual(total["budget"], df["spend"].sum())
+    self.assertAlmostEqual(
+        total["allocated_cost"], out["optimized_spend"].sum()
+    )
+    self.assertAlmostEqual(
+        total["unspent_budget"], total["budget"] - total["allocated_cost"]
+    )
     self.assertEqual(int(total["n_units"]), len(df))
     self.assertEqual(int(total["n_units_excluded_negative_roi"]), 5)
     self.assertGreaterEqual(total["marginal_roi_at_optimum"], 0.0)
@@ -1545,11 +1858,11 @@ class OptimizeSaturationFrameTest(unittest.TestCase):
         float(out.loc[in_scope, "optimized_spend"].sum()),
         float(df.loc[in_scope, "spend"].sum()) + 1.0,
     )
-    # Budget K = actual spend of the target units only.
+    # The budget = actual spend of the target units only.
     total = metrics[
         (metrics["target_geo"] == "all") & (metrics["target_item"] == "all")
     ].iloc[0]
-    self.assertAlmostEqual(total["K"], df.loc[in_scope, "spend"].sum())
+    self.assertAlmostEqual(total["budget"], df.loc[in_scope, "spend"].sum())
     self.assertEqual(int(total["n_units"]), int(in_scope.sum()))
     self.assertEqual(set(metrics["target_geo"]), {"all", "G0", "G2"})
     self.assertEqual(set(metrics["target_item"]), {"all", "I1"})
@@ -1568,10 +1881,12 @@ class OptimizeSaturationFrameTest(unittest.TestCase):
         (metrics["target_geo"] == "all") & (metrics["target_item"] == "all")
     ].iloc[0]
     self.assertEqual(total["budget_mode"], "roi_target")
-    self.assertTrue(pd.isna(total["K"]))
+    self.assertTrue(pd.isna(total["budget"]))
     self.assertTrue(pd.isna(total["unspent_budget"]))
     self.assertTrue(pd.isna(total["marginal_roi_at_optimum"]))
-    self.assertAlmostEqual(total["K_out"], out["optimized_spend"].sum())
+    self.assertAlmostEqual(
+        total["allocated_cost"], out["optimized_spend"].sum()
+    )
     cell_max = df.groupby(["geo", "item"])["spend"].transform("max")
     self.assertTrue((out["optimized_spend"] <= cell_max + 1e-9).all())
 
@@ -1746,8 +2061,10 @@ class OptimizeSaturationFrameTest(unittest.TestCase):
         (metrics["target_geo"] == "all") & (metrics["target_item"] == "all")
     ].iloc[0]
     self.assertEqual(total["reallocate_within"], "date")
-    self.assertAlmostEqual(total["K"], df["spend"].sum())
-    self.assertAlmostEqual(total["K_out"], by_date["optimized_spend"].sum())
+    self.assertAlmostEqual(total["budget"], df["spend"].sum())
+    self.assertAlmostEqual(
+        total["allocated_cost"], by_date["optimized_spend"].sum()
+    )
     # mu* is per date: min <= median <= max, not all equal in general.
     self.assertLessEqual(total["marginal_roi_at_optimum_min"],
                          total["marginal_roi_at_optimum"] + 1e-12)
@@ -1810,9 +2127,13 @@ class SpendChartsTest(unittest.TestCase):
   def test_chart_colors_and_labels(self):
     """The two-line charts carry the documented colours and labels."""
     calls = []
+    y_labels = []
 
-    def _record(dates, series, out_path, title, start_date, end_date):
+    def _record(
+        dates, series, out_path, title, start_date, end_date, y_label="Amount"
+    ):
       del dates, title, start_date, end_date
+      y_labels.append(y_label)
       calls.append((
           os.path.basename(out_path),
           [(color, label) for _, color, label in series],
@@ -1823,6 +2144,8 @@ class SpendChartsTest(unittest.TestCase):
     ):
       self._call("/does/not/need/to/exist")
 
+    # A spend treatment is money: both charts keep the "Amount" axis.
+    self.assertEqual(y_labels, ["Amount", "Amount"])
     self.assertEqual(
         calls,
         [

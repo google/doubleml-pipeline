@@ -872,6 +872,157 @@ class AllocationTest(unittest.TestCase):
       self.assertTrue(bool(np.all(alloc >= -1e-9)), family)
       self.assertTrue(bool(np.all(alloc <= self.t_bar + 1e-6)), family)
 
+  def test_budget_search_finds_marginal_rois_far_from_one(self):
+    """An outcome in very small or very large units gives the same split.
+
+    Multiplying every ``theta`` by a constant multiplies the marginal ROI
+    ``mu*`` by it and leaves the allocation unchanged; the search for ``mu*``
+    starts at 1 and has to reach it within its bounded number of steps.
+    """
+    for family, alpha in [("exp", 0.02), ("log", 0.05), ("power", 0.5)]:
+      reference = saturation.solve_budget_allocation(
+          family, alpha, self.theta, self.budget, self.t_bar
+      )
+      for unit in (1e-15, 1e15):
+        with self.subTest(family=family, unit=unit):
+          scaled = saturation.solve_budget_allocation(
+              family, alpha, unit * self.theta, self.budget, self.t_bar
+          )
+          np.testing.assert_allclose(
+              scaled.allocation, reference.allocation, rtol=1e-6, atol=1e-6
+          )
+          self.assertAlmostEqual(scaled.spent / self.budget, 1.0, places=8)
+          self.assertAlmostEqual(
+              scaled.mu / (unit * reference.mu), 1.0, places=6
+          )
+
+  def test_marginal_roi_per_unit(self):
+    """``roi_offset`` / ``roi_weight``: unit t earns ``o_t + nu w_t``."""
+    rng = np.random.default_rng(1)
+    offset = rng.uniform(0.001, 0.004, size=40)
+    weight = rng.uniform(1.0, 4.0, size=40)
+    budget = 0.5 * self.budget
+    for family, alpha in [("exp", 0.02), ("log", 0.05), ("power", 0.5)]:
+      with self.subTest(family=family):
+        sol = saturation.solve_budget_allocation(
+            family, alpha, self.theta, budget, self.t_bar,
+            roi_offset=offset, roi_weight=weight,
+        )
+        # The budget binds: it is spent, and the returned multiplier is nu.
+        self.assertAlmostEqual(sol.spent / budget, 1.0, places=8)
+        self.assertGreater(sol.mu, 0.0)
+        mroi = self.theta * saturation.saturation_derivative(
+            sol.allocation, family, alpha
+        )
+        interior = (sol.allocation > 1e-6) & (
+            sol.allocation < self.t_bar - 1e-6
+        )
+        self.assertGreater(int(interior.sum()), 5)
+        np.testing.assert_allclose(
+            mroi[interior], (offset + sol.mu * weight)[interior], rtol=1e-6
+        )
+        # A unit at its cap earns at least that much.
+        at_cap = sol.allocation >= self.t_bar - 1e-6
+        self.assertTrue(
+            np.all(mroi[at_cap] >= (offset + sol.mu * weight)[at_cap] - 1e-9)
+        )
+        # Without a binding budget nu = 0: every unit below its cap sits
+        # where its marginal ROI is o_t.
+        free = saturation.solve_budget_allocation(
+            family, alpha, self.theta, 1e9, self.t_bar,
+            roi_offset=offset, roi_weight=weight,
+        )
+        self.assertEqual(free.mu, 0.0)
+        mroi = self.theta * saturation.saturation_derivative(
+            free.allocation, family, alpha
+        )
+        below_cap = (free.allocation > 1e-6) & (
+            free.allocation < self.t_bar - 1e-6
+        )
+        np.testing.assert_allclose(
+            mroi[below_cap], offset[below_cap], rtol=1e-6
+        )
+        self.assertEqual(
+            free.all_at_cap, bool(np.all(free.allocation >= self.t_bar))
+        )
+        # One offset and one weight for all units are one common marginal
+        # ROI: the allocation without them.
+        same = saturation.solve_budget_allocation(
+            family, alpha, self.theta, budget, self.t_bar,
+            roi_offset=0.001, roi_weight=2.0,
+        )
+        plain = saturation.solve_budget_allocation(
+            family, alpha, self.theta, budget, self.t_bar
+        )
+        np.testing.assert_allclose(
+            same.allocation, plain.allocation, rtol=1e-6, atol=1e-6
+        )
+        self.assertAlmostEqual(
+            (0.001 + 2.0 * same.mu) / plain.mu, 1.0, places=6
+        )
+
+  def test_budget_between_the_floor_cost_and_the_cap_cost_does_not_bind(self):
+    """With ``roi_offset``: a budget the floors do not use up gives nu = 0.
+
+    At ``nu = 0`` every unit is funded until its marginal ROI falls to its
+    floor ``o_t``, which costs less than funding every unit to its cap.  A
+    budget between the two costs does not bind: the allocation is the one of
+    an unlimited budget and the multiplier is exactly 0.
+    """
+    offset = np.full(40, 0.02)
+    weight = np.full(40, 2.0)
+    free = saturation.solve_budget_allocation(
+        "exp", 0.02, self.theta, 1e9, self.t_bar,
+        roi_offset=offset, roi_weight=weight,
+    )
+    cost_of_all_caps = 40 * self.t_bar
+    # The floors stop the units below their caps.
+    self.assertLess(free.spent, 0.9 * cost_of_all_caps)
+    budget = 0.5 * (free.spent + cost_of_all_caps)
+
+    sol = saturation.solve_budget_allocation(
+        "exp", 0.02, self.theta, budget, self.t_bar,
+        roi_offset=offset, roi_weight=weight,
+    )
+
+    self.assertEqual(sol.mu, 0.0)
+    np.testing.assert_array_equal(sol.allocation, free.allocation)
+
+  def test_all_at_cap_only_without_a_binding_budget(self):
+    """``all_at_cap`` is True only when the budget does not bind."""
+    binding = saturation.solve_budget_allocation(
+        "exp", 0.02, self.theta, 0.5 * self.budget, self.t_bar
+    )
+    free = saturation.solve_budget_allocation(
+        "exp", 0.02, self.theta, 1e9, self.t_bar
+    )
+
+    # The binding budget is spent and leaves units below their caps.
+    self.assertAlmostEqual(binding.spent / (0.5 * self.budget), 1.0, places=8)
+    self.assertFalse(binding.all_at_cap)
+    # Every theta is positive: without a binding budget all units are capped.
+    np.testing.assert_array_equal(free.allocation, np.full(40, self.t_bar))
+    self.assertTrue(free.all_at_cap)
+
+  def test_marginal_roi_per_unit_rejects_impossible_values(self):
+    """Offset and weight come together and are finite and positive."""
+    args = ("exp", 0.02, self.theta, self.budget, self.t_bar)
+    for only in ("roi_offset", "roi_weight"):
+      with self.subTest(only=only):
+        with self.assertRaisesRegex(ValueError, "given together"):
+          saturation.solve_budget_allocation(*args, **{only: 1.0})
+    for name in ("roi_offset", "roi_weight"):
+      for bad in (0.0, -1.0, np.nan, np.inf):
+        with self.subTest(argument=name, value=bad):
+          kwargs = {"roi_offset": 1.0, "roi_weight": 1.0, name: bad}
+          with self.assertRaisesRegex(ValueError, f"{name} must be finite"):
+            saturation.solve_budget_allocation(*args, **kwargs)
+          # An impossible value is an error whatever the budget.
+          with self.assertRaisesRegex(ValueError, f"{name} must be finite"):
+            saturation.solve_budget_allocation(
+                "exp", 0.02, self.theta, 0.0, self.t_bar, **kwargs
+            )
+
   def test_allocation_improves_the_objective(self):
     for family, alpha in [("exp", 0.02), ("log", 0.05), ("power", 0.5)]:
       alloc = saturation.optimal_allocation(

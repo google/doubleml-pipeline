@@ -485,6 +485,43 @@ class MetricFormulasExecutionTest(unittest.TestCase):
         / "007_optimization",
     )
 
+  def test_threshold_of_a_treatment_and_break_even_gross_margin(self):
+    """The threshold is read per treatment; the margin by treatment type."""
+    # A gross margin of 0.4 gives each treatment the threshold of its type.
+    meta = {
+        "opt_threshold_roi": None,
+        "opt_threshold_roi_by_treatment": {
+            "treat_spend": 2.5,
+            "treat_rate": 1.5,
+        },
+    }
+    self.assertEqual(self.formulas.threshold_for(meta, "treat_spend"), 2.5)
+    self.assertEqual(self.formulas.threshold_for(meta, "treat_rate"), 1.5)
+    # A gross margin column: one threshold per row, so no single number.
+    self.assertIsNone(
+        self.formulas.threshold_for(
+            {"opt_threshold_roi_by_treatment": {"treat_rate": None}},
+            "treat_rate",
+        )
+    )
+    # A run written before the per-treatment record.
+    self.assertEqual(
+        self.formulas.threshold_for({"opt_threshold_roi": 1.0}, "treat_rate"),
+        1.0,
+    )
+
+    margin = self.formulas.break_even_gross_margin
+    # A cost paid on top of the revenue: m * KPI - cost = 0 at m = 1 / ROI.
+    self.assertAlmostEqual(margin(2.5, "spend"), 0.4)
+    self.assertAlmostEqual(margin(2.5, "impressions"), 0.4)
+    self.assertIsNone(margin(0.8, "spend"))
+    # A price cut: m * KPI - (1 - m) * cost = 0 at m = 1 / (1 + ROI).
+    self.assertAlmostEqual(margin(1.5, "percentage"), 0.4)
+    self.assertAlmostEqual(margin(1.5, "price"), 0.4)
+    self.assertAlmostEqual(margin(0.25, "percentage"), 0.8)
+    for roi in (None, 0.0, -1.0):
+      self.assertIsNone(margin(roi, "percentage"))
+
 
 if __name__ == "__main__":
   unittest.main()

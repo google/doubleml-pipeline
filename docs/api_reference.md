@@ -12,7 +12,7 @@ This document outlines the core public classes and functions available in the
 The central manager for orchestrating the DoubleML execution pipeline, handling
 parallelization, model selection, and visual reporting.
 
-#### `__init__(self, y_col, d_cols, x_cols_list, ml_models_y, ml_models_t, n_folds_list, output_dir, n_jobs=-1, covariates_for_cate_list=None, cate_structure_list=None, time_budget=15, date_col=None, geo_col=None, item_col=None, geo_name_col=None, item_name_col=None, run_sensitivity=False, sensitivity_scope=None, ground_truth_existence=False, ground_truth_effect_column=None, treatment_types=None, treatment_spend_cols=None, sales_col=None, peak_months=None, optimize=False, simple_optimization=None, opt_periods=None, opt_threshold_roi=1.0, opt_other_cost_variables=None, generate_html=True, opt_geos=None, opt_items=None, saturation_config=None, hparam_policy="global")`
+#### `__init__(self, y_col, d_cols, x_cols_list, ml_models_y, ml_models_t, n_folds_list, output_dir, n_jobs=-1, covariates_for_cate_list=None, cate_structure_list=None, time_budget=15, date_col=None, geo_col=None, item_col=None, geo_name_col=None, item_name_col=None, run_sensitivity=False, sensitivity_scope=None, ground_truth_existence=False, ground_truth_effect_column=None, treatment_types=None, treatment_spend_cols=None, sales_col=None, peak_months=None, optimize=False, simple_optimization=None, opt_periods=None, opt_threshold_roi=None, opt_other_cost_variables=None, generate_html=True, opt_geos=None, opt_items=None, saturation_config=None, hparam_policy="global", opt_gross_margin=None)`
 
 **Parameters:**
 
@@ -76,14 +76,22 @@ parallelization, model selection, and visual reporting.
     a key that is not in `d_cols` (did-you-mean hint included) or a lag
     without an entry whose base column has a non-`'spend'` one raise
     `ValueError` at construction instead of being ignored silently. A
-    `'percentage'` treatment must hold values in `[0, 1]` and requires a
+    `'percentage'` treatment is a rate with `0 <= rate < 1` (a rate of 1,
+    i.e. 100%, or more is rejected: its cost `sales * d / (1 - d)` is
+    undefined) and requires a
     `sales_col` present in `df` (`ValueError` otherwise). Note: Phase 4 ROI
     charts are generated only for `"percentage"`, `"impressions"`, or
     `"price"`; these charts and the optimization of such a treatment require
     both `treatment_spend_cols` and `sales_col`, otherwise they are skipped
     with a warning (a `'price'` treatment gets its `treatment_spend_cols`
-    entry built from `sales_col` when none is given). For `"spend"`, they are
-    skipped as they are redundant with the Phase 4 optimization. Example:
+    entry built from `sales_col` when none is given; a `'percentage'`
+    treatment always needs its cost column, because the pipeline cannot tell
+    a discount on all sales from a coupon that part of the sales redeems).
+    For `"spend"`, they are skipped as they are redundant with the Phase 4
+    optimization. The type also selects the cost function of the
+    saturation-aware optimizer and the defaults of `optimization.budget_mode`
+    and `optimization.threshold_roi_type` (see **Optimization modes**).
+    Example:
     `{'discount_rate': 'percentage', 'tv_spend': 'spend', 'price': {'type':
     'price', 'benchmark': 'q_95'}}`.
 -   `treatment_spend_cols` *(Optional[Dict[str, str]], default=None)*: Maps
@@ -103,19 +111,18 @@ parallelization, model selection, and visual reporting.
     saturation family is configured (i.e. the `saturation` block is present,
     with `family` defaulting to `'tanh'`), `True` otherwise — so
     turning saturation on only means adding the block. An explicit
-    `True`/`False` always wins for `spend` treatments. **Non-`spend` treatment
-    types (`percentage` / `impressions` / `price`) always force `True`** (with
-    a warning when the derived or explicit value was `False`): the
-    saturation-aware optimizer is only implemented for `treatment_type='spend'`.
+    `True`/`False` always wins, for every treatment type: the
+    saturation-aware optimizer also serves `percentage` / `impressions` /
+    `price` treatments, through a cost function (see **Optimization modes**).
     Even with `False`, a treatment for which Phase 0 selects the linear model
     (`selected_family=None`) automatically uses the existing optimizer with a
     warning; the value itself is not rewritten. Passing `True` explicitly
-    together with a configured family (spend treatments only) emits a
+    together with a configured family emits a
     `UserWarning` that Phase 0's alpha estimate will be discarded by the
     simple optimizer. The value in force is
     written to `metadata.json["simple_optimization"]` (next to the user's
-    selection, `simple_optimization_requested`, the derived value,
-    `simple_optimization_derived`, and `simple_optimization_forced`) and
+    selection, `simple_optimization_requested`, and the derived value,
+    `simple_optimization_derived`) and
     shown in the HTML header (`Simple Optimization: user selection: … | in
     force: …`). Example: `False`.
 -   `opt_periods` *(Optional[tuple[Any, Any]], default=None)*: Tuple of start
@@ -123,16 +130,30 @@ parallelization, model selection, and visual reporting.
     window lies outside the data's date range, a `UserWarning` is emitted and
     `opt_periods` is reset to `None` (the full range). Example:
     `('2023-01-01', '2023-12-31')`.
--   `opt_threshold_roi` *(float, default=1.0)*: ROI
-    threshold `r >= 0` (`workflow.DEFAULT_THRESHOLD_ROI = 1.0`). Defaults to
-    `1.0` across every optimizer mode (`simple_optimization=True`,
-    `simple_optimization=False` with `budget_mode='fixed'` or `'roi_target'`,
-    and the linear fallback). A negative value raises
-    `ValueError` at initialization. Applied per row (instance) in both
+-   `opt_threshold_roi` *(Optional[float | str], default=None)*: ROI
+    threshold `r`: one number that is 0 or more for all rows (`1.5`), or the
+    name of a column that holds one threshold greater than 0 per row. `None`
+    means **not given**: the threshold then comes from `opt_gross_margin` or,
+    without it, is `workflow.DEFAULT_THRESHOLD_ROI = 1.0` in every optimizer
+    mode (`simple_optimization=True`, `simple_optimization=False` with
+    `budget_mode='fixed'` or `'roi_target'`, and the linear fallback). A
+    number that is negative or not finite, a non-numeric value or an empty
+    string raises `ValueError` at construction; a column is checked at the
+    start of `run_full_pipeline` (every row needs a threshold greater than 0:
+    a threshold of `0`, "no requirement", is one setting for the whole run,
+    the number `0`). A threshold column gives every row its own threshold,
+    under both values of `budget_mode` and with both optimizers; it is
+    recorded in `metadata.json` (`opt_threshold_roi_column`) and in
+    `optimization_metrics.csv` (`threshold_roi_column`). A threshold and a
+    gross margin are the same number in two forms (see `opt_gross_margin`),
+    so a threshold column and the gross margin column with the corresponding
+    values give the same allocation. The ROI is the
+    incremental outcome per unit of **cost** (`treatment_spend_cols`).
+    Applied per row (instance) in both
     optimizers: in the saturation-aware optimizer it is the per-unit constraint
     `ROI_t(T_t) >= r` (with `optimization.threshold_roi_type = 'marginal'`:
-    `theta_t fbar'(T_t) >= r`), enforced as the cap `T_t <= T_t^r` (see
-    `optimize_saturation`); in the simple optimizer it cuts rows inside
+    the marginal ROI of the unit `>= r`), enforced as the cap `T_t <= T_t^r`
+    (see `optimize_saturation`); in the simple optimizer it cuts rows inside
     `opt_periods` whose row-level `ROI < r` (see `optimize`). Pass `0.0` in
     `fixed` or simple mode for no ROI floor. Example: `1.5`.
 -   `opt_geos` *(Optional[List[Any]], default=None)* / `opt_items`
@@ -167,6 +188,39 @@ parallelization, model selection, and visual reporting.
     estimation (cross-fitting, CATE, repetitions, median aggregation), the
     combined-error ranking or any Phase 4 output; it has no effect on Phase 0.
     Example: `"per_fold"`.
+-   `opt_gross_margin` *(Optional[float | str], default=None)*: The gross
+    margin `m` of the optimization: one number greater than 0 and less than 1
+    for all rows (`0.4` for a gross margin of 40%), or the name of a column
+    that holds one such number per row. The ROI threshold of every treatment
+    is derived from it (`optimization.threshold_from_margin`): `r = 1 / m`
+    for a `spend` / `impressions` treatment and `r = (1 - m) / m` for a
+    `price` / `percentage` treatment, whose cost is a discount that the sales
+    already exclude. Give either `opt_gross_margin` or `opt_threshold_roi`;
+    both raise `ValueError`. With a margin, `optimization.threshold_roi_type`
+    defaults to `'marginal'` — the threshold is the break-even point of the
+    last unit of cost, so the allocation maximizes the incremental gross
+    profit — and a value given by the caller (`'average'`) still wins; with
+    `'average'` the threshold only guarantees that every unit breaks even. A
+    number that is not greater than 0 and less than 1, a non-numeric value or
+    an empty string raises `ValueError` at construction, whatever the
+    treatment type and the `budget_mode`; a column is checked by the same
+    rule at the start of `run_full_pipeline` (every row needs a margin). A
+    margin column gives every row its own threshold, under both values of
+    `budget_mode` and with both optimizers; under `'fixed'` with
+    `'marginal'` the budget then goes where it earns the most gross profit
+    (see `optimize_saturation`). With a margin
+    both optimizers also report the incremental gross profit before and after
+    the optimization (`optimization.incremental_gross_profit`: the metrics,
+    the yearly matrix and the chart
+    `*_timeseries_incremental_gross_profit_before_after.png`). The margin,
+    the derived thresholds and the formula are recorded in `metadata.json`
+    (`opt_gross_margin`, `opt_threshold_roi_by_treatment`,
+    `opt_threshold_roi`, `opt_threshold_roi_source`,
+    `opt_threshold_roi_formula`) and in `optimization_metrics.csv`. With
+    treatments of different types the thresholds differ
+    (`opt_gross_margin=0.4`: `2.5` for a `spend` treatment, `1.5` for a
+    `percentage` treatment); `opt_threshold_roi` and
+    `opt_threshold_roi_formula` then are `null`. Example: `0.4`.
 
 > [!NOTE]
 > Compute-time behaviour that applies under **both** policies: Phase 1
@@ -195,21 +249,50 @@ defaulting to `'tanh'`); `None` means no block or an explicit `family: None`.
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | `False` | any | any | any | any | No optimization phase. |
 | `True` | `True` | any | any | any | Existing simple optimizer (`opt_threshold_roi` applied per row). |
-| `True` | `False` | set | family | `spend`, one treatment | **Saturation-aware optimizer** (one KKT pass with the ROI cap, see `optimize_saturation`). |
-| `True` | `False` | set | `None` | `spend` | **Linear fallback**: warns *"saturation was not identified; falling back to linear optimization"* and runs the existing optimizer. |
-| `True` | `False` | set | any | `spend`, several treatments | Warns (`Optimization with multiple treatments is not yet supported.`) and runs **no** optimizer; optimization (either mode) is only performed for a single treatment (saturation-aware optimization for several treatments is future work). |
-| `True` | *(forced to `True`)* | any | any | `percentage` / `impressions` / `price` | `simple_optimization` is **forced to `True` at construction** (warning when it was `False`) and the existing optimizer runs; the saturation-aware optimizer needs a cost model `spend = g(treatment)` that is not specified yet. |
-| `True` | `False` | `None` | — | `spend` | **Raises `ValueError`** at construction. |
+| `True` | `False` | set | family | any, one treatment | **Saturation-aware optimizer** (one KKT pass with the ROI cap, see `optimize_saturation`). The budget and the ROI count money: the cost function of the treatment type turns the treatment into its cost (table below). |
+| `True` | `False` | set | `None` | any | **Linear fallback**: warns *"saturation was not identified; falling back to linear optimization"* and runs the existing optimizer. |
+| `True` | `False` | set | any | any, several treatments | Warns (`Optimization with multiple treatments is not yet supported.`) and runs **no** optimizer; optimization (either mode) is only performed for a single treatment (saturation-aware optimization for several treatments is future work). |
+| `True` | `False` | `None` | — | any | **Raises `ValueError`** at construction. |
 
 All rows assume one treatment: with several treatments no optimization runs
 (both optimizers require `len(d_cols) <= 1`), and only the warnings are
 emitted.
 
-For `spend` treatments `simple_optimization=False` is never
-overridden to `True` when `saturation_config` is given (earlier versions did
-that with a warning), and `budget_mode='roi_target'` together with
-`opt_threshold_roi=0` raises `ValueError` at construction (the default
-`opt_threshold_roi=1.0` satisfies `roi_target` out of the box).
+`simple_optimization=False` is never overridden to `True` when
+`saturation_config` is given (earlier versions did that with a warning, and
+until the cost functions below existed a non-`spend` treatment forced it), and
+`budget_mode='roi_target'` together with a threshold of `0` raises
+`ValueError` at construction (the default threshold `1.0` satisfies
+`roi_target` out of the box).
+
+**Cost of the treatment and defaults by treatment type** (saturation-aware
+optimizer; a value given by the caller always wins over a default):
+
+| `treatment_type` | Cost function (`optimization.COST_FUNCTIONS`) | Default `budget_mode` | Default `threshold_roi_type` |
+| :--- | :--- | :--- | :--- |
+| `spend` | `treatment`: the treatment is the money. | `'fixed'` | `'average'` |
+| `impressions` | `fixed_unit_cost`: the unit cost of the row (cost column / impressions) times the impressions. | `'fixed'` | `'average'` |
+| `price` | `sales_coupled` when the pipeline built the cost from `sales_col` (no `treatment_spend_cols` entry); `fixed_unit_cost` when the caller gave the cost column. | `'roi_target'` | `'marginal'` |
+| `percentage` | The cost column is required. `sales_coupled` when it equals `sales_col * d / (1 - d)` on every row (checked automatically, relative tolerance `1e-6`); `fixed_unit_cost` otherwise. | `'roi_target'` | `'marginal'` |
+
+`sales_coupled` is the cost of a discount on **all** sales of a row,
+`(sales of the row under the treatment) * d / (1 - d)`, so the cost follows
+the sales that the discount itself moves; it also needs `y_col == sales_col`
+and is never used for a lagged treatment. `fixed_unit_cost` keeps the unit
+cost that the row actually had. `threshold_roi_type` also defaults to
+`'marginal'` whenever `opt_gross_margin` is given. A `price` / `percentage`
+discount has no budget that moves between rows and is judged by the return of
+its last unit, hence its defaults. The function in force, the reason and the
+result of the `percentage` check (`n_rows_cost_formula_checked`,
+`n_rows_cost_formula_match`) are written to
+`metadata.json["phase4_optimization"]`, the console and
+`optimization_metrics.csv`.
+
+With a non-`spend` treatment a row of the target set is an allocation unit
+only where its actual treatment and its actual cost are positive; a row
+**without treatment stays without** (the data do not say what a treatment
+there would cost). A `spend` row without spend can still receive some, as
+before.
 
 > [!IMPORTANT]
 > The last row is a **behaviour change**. Previously this combination emitted a
@@ -219,21 +302,15 @@ that with a warning), and `budget_mode='roi_target'` together with
 > meaningless answer. It now fails loudly instead.
 
 > [!NOTE]
-> The non-spend fallback row exists because the saturation allocator budgets the
-> treatment column directly, i.e. it assumes `g(T) = T`. For a discount rate or
-> an impression count that constraint is not denominated in money, so a cost
-> model `spend = g(treatment)` is required before saturation-aware optimization
-> is meaningful. Phases 0–3 still run with saturation for these treatments; only
-> the Phase 4 optimizer falls back.
-
-> [!NOTE]
-> At the start of Phase 4, when the saturation-aware optimizer is in force
-> (`optimize=True`, `simple_optimization=False`, a configured family), the
-> orchestrator warns (console line and `UserWarning`) if a lag of a treatment
-> (`<d_col>_l<p>`, see `treatment_lag_covariates()`) is among that
-> treatment's `x_cols` or `covariates_for_cate`: the allocator assumes no
-> carryover (the response of a row depends on that row's spend only), which a
-> lagged treatment covariate violates. The message suggests
+> At the start of `run_full_pipeline`, when the saturation-aware optimizer
+> is in force (`optimize=True`, `simple_optimization=False`, a configured
+> family), the orchestrator warns (console line and `UserWarning`) if a lag
+> of a treatment (`<d_col>_l<p>`, see `treatment_lag_covariates()`) is among
+> that treatment's `x_cols` or `covariates_for_cate`: the allocator assumes
+> no carryover (the response of a row depends on that row's treatment only),
+> which a lagged treatment covariate violates. The check runs before a
+> `price` treatment is renamed to its gap column, so it covers every
+> treatment type. The message suggests
 > `optimization.reallocate_within = 'date'` or dropping the lags.
 
 **Saturation DML parameters:**
@@ -329,10 +406,10 @@ Family default bounds (manual mode): `'power'` -> `(0.05, 0.95)`; `'exp'`,
 
 | Key | Type | Default | Meaning |
 | :--- | :--- | :--- | :--- |
-| `budget_mode` | `str` | `'fixed'` | `'fixed'`: the budget `K = (1 + budget_increment) x actual total of the target units` is allocated in one KKT pass. `'roi_target'`: no budget; every unit with `theta_t > 0` receives `min(T_bar_t, T_t^r)` (requires `opt_threshold_roi > 0`; `budget_increment` / `budget_reallocate` are ignored with an INFO line when explicitly passed). |
-| `threshold_roi_type` | `str` | `'average'` | The quantity of every unit that `opt_threshold_roi = r` bounds from below; it defines the ROI cap `T_t^r`. `'average'`: the ROI of the unit, `theta_t fbar(T) / T >= r`. `'marginal'`: the ROI of its last unit of spend, `theta_t fbar'(T) >= r`; the allocation then maximizes `sum_t (theta_t fbar(T_t) - r T_t)` (within `K` under `fixed`). Other values raise `ValueError` (`optimization.THRESHOLD_ROI_TYPES`). |
+| `budget_mode` | `str` | `'fixed'` (`'roi_target'` for a `price` / `percentage` treatment) | `'fixed'`: the budget `K = (1 + budget_increment) x actual total cost of the target units` is allocated in one KKT pass. `'roi_target'`: no budget; every unit with `theta_t > 0` receives `min(T_bar_t, T_t^r)` (requires `opt_threshold_roi > 0`; `budget_increment` / `budget_reallocate` are ignored with an INFO line when explicitly passed). |
+| `threshold_roi_type` | `str` | `'average'` (`'marginal'` for a `price` / `percentage` treatment and whenever `opt_gross_margin` is given) | The quantity of every unit that the threshold `r` bounds from below; it defines the ROI cap `T_t^r`. With the cost `C_t(T)` of the treatment (`T` itself for `spend`): `'average'`: the ROI of the unit, `theta_t fbar(T) / C_t(T) >= r`. `'marginal'`: the ROI of its last unit of cost, `theta_t fbar'(T) / C_t'(T) >= r`; the allocation then maximizes the incremental gross profit `sum_t m_t (theta_t fbar(T_t) - r_t C_t(T_t))` (within `K` under `fixed`), where `m_t` is the gross margin at which the threshold `r_t` of the unit is the break-even ROI (`optimization.margin_from_threshold`). Other values raise `ValueError` (`optimization.THRESHOLD_ROI_TYPES`). |
 | `budget_increment` | `float` | `0.0` | `fixed` only. `>= -1`. |
-| `budget_reallocate` | `bool` | `True` | `fixed` only. `True` (default): `K' = K`, one solve with the effective caps `min(T_bar_t, T_t^r)` -- the spend of negative-ROI units and the amount removed by the ROI cap are redistributed. `False`: `K' = K_+` (negative-ROI spend removed), one solve with the caps `T_bar_t`, then `T_t* = min(T_t^(1), T_t^r)` without redistribution (`unspent_budget`). |
+| `budget_reallocate` | `bool` | `True` | `fixed` only. `True` (default): `K' = K`, one solve with the effective caps `min(T_bar_t, T_t^r)` -- the spend of negative-ROI units and the amount removed by the ROI cap are redistributed. `False`: `K' = K_+` (negative-ROI spend removed). Under `'average'`: one solve with the caps `T_bar_t`, then `T_t* = min(T_t^(1), T_t^r)` without redistribution (`unspent_budget`). Under `'marginal'`: the same single solve as with `True`, within `K_+` (every funded unit keeps a marginal ROI of `r` or more, so nothing is cut afterwards). |
 | `cap_quantile` | `float` | `1.0` (`optimization.DEFAULT_CAP_QUANTILE`) | Support cap `T_bar_t = max(Q_q(cell_t), T_t^actual)`: the `q`-quantile of the positive actual treatment within the unit's geo × item cell, floored at the unit's own actual value; `1.0` is the cell maximum. Must lie in `(0, 1]` (`ValueError` otherwise). |
 | `reallocate_within` | `str` | `'all'` | `'all'`: one KKT problem over all allocation units (spend moves across days, geos and items). `'date'`: one KKT problem per date with the per-date budget (no cross-day movement). Other values raise `ValueError` (`optimization.REALLOCATE_WITHIN`). |
 
@@ -693,7 +770,10 @@ treatment is 0.
     `<d>_investment`; see [What the pipeline does with a price
     treatment](advanced.md#what-the-pipeline-does-with-a-price-treatment)).
 -   `ValueError`: For an invalid `treatment_types` value, a `'percentage'`
-    treatment with values outside `[0, 1]` or without a valid `sales_col`, a
+    treatment with a value below 0 or of 1 or more, or without a valid
+    `sales_col`, a threshold column (`opt_threshold_roi`) with a value that
+    is not greater than 0, a gross margin column (`opt_gross_margin`) with a
+    value that is not greater than 0 and less than 1, a
     `treatment_spend_cols` column missing from `df`, or an
     `opt_other_cost_variables` entry that is also in `d_cols` or
     `treatment_spend_cols`.
@@ -709,8 +789,27 @@ Returns `{d_col: [lag columns]}` for every treatment that has at least one
 lag of itself — a column named `<d_col>_l<p>` as produced by
 `preprocessing.features.create_lagged_features` — among its `x_cols` or
 `covariates_for_cate`. Such a column is a function of past treatment; the
-Phase 4 warning described in the **Optimization modes** notes is built from
-this mapping. Treatments without such a column are absent from the result.
+warning described in the **Optimization modes** notes is built from this
+mapping. A lag is recognized by this name only. Treatments without such a
+column are absent from the result.
+
+#### `threshold_roi_by_treatment(self) -> Dict[str, Optional[float]]`
+
+Returns the ROI threshold of every treatment in `d_cols`: `opt_threshold_roi`
+(or `workflow.DEFAULT_THRESHOLD_ROI`) as given, or the gross margin turned
+into a threshold with the formula of the treatment's type
+(`optimization.threshold_from_margin`). `opt_gross_margin=0.4` with a
+`spend` treatment `tv_spend` and a `percentage` treatment `discount` gives
+`{'tv_spend': 2.5, 'discount': 1.5}`. A value is `None` for a threshold
+column or a gross margin column (one threshold per row). Written to
+`metadata.json["opt_threshold_roi_by_treatment"]`.
+
+The read-only properties `opt_threshold_roi` and `opt_threshold_roi_formula`
+hold the number and the formula (`'1 / m'` or `'(1 - m) / m'`) when they are
+the same for every treatment, and `None` otherwise. The attributes
+`opt_threshold_roi_col` and `opt_gross_margin_col` hold the name of the
+column when the threshold or the gross margin was given as a column, and
+`None` otherwise.
 
 #### `format_cate_equation(self, coef_dict)`
 
@@ -944,9 +1043,11 @@ earlier (NaN when that date is absent).
 #### `create_amount_from_pct(df, sales_col, d_col, output_col) -> pd.DataFrame`
 
 Converts a percentage discount / rate treatment into a monetary amount
-column, `output_col = sales_col * d_col / (1 - d_col)`, with `d_col` clipped
-to at most `0.999` to avoid a division by zero. Useful to build the
-`treatment_spend_cols` column of a `"percentage"` treatment.
+column, `output_col = sales_col * d_col / (1 - d_col)` (`sales_col` holds the
+sales after the discount: sales of 80 at a rate of 0.2 give 20). Useful to
+build the `treatment_spend_cols` column of a `"percentage"` treatment. Raises
+`ValueError` when `sales_col` or `d_col` is not a column of `df`, or when
+`d_col` holds a rate of 1 (100%) or more, at which the amount is undefined.
 
 **Parameters:**
 
@@ -2204,6 +2305,12 @@ Builds the self-contained interactive HTML report of a run from the files
 under `output_dir` (every chart is embedded as a base64 data URI, so the file
 can be shared on its own).
 
+Names and texts that come from the data or the configuration (column names,
+geo / item values, treatment names) are shown as they were given: a column
+named `a<b & "c"` appears as that text in the header, the selectors, the tab
+titles and the optimization tab, and cannot add markup or script to the
+report.
+
 ### Function: `generate_html_report`
 
 #### `generate_html_report(output_dir: str) -> str | None`
@@ -2250,14 +2357,13 @@ family and `n/a` when a saturation run's metadata lacks the Phase 0 record
 decision — whether the simple optimizer ran — as `user selection:
 <True|False|not set (default <True|False>: …)> | final decision:
 <True|False>`: the final decision is `True` when `simple_optimization` was in
-force (selected, derived from the saturation family, or forced — then
-` (forced: non-spend treatment)` is appended) and, otherwise, for the
-treatments whose Phase 4 fell back to the simple optimizer (` (linear
+force (selected, or derived from the saturation family) and, otherwise, for
+the treatments whose Phase 4 fell back to the simple optimizer (` (linear
 fallback: Phase 0 selected linear for <treatments>)` is appended; with several
 treatments that disagree the decision is listed as `<treatment>:
 <True|False>, …`). Read from `metadata["simple_optimization_requested"]`,
-`["simple_optimization_derived"]`, `["simple_optimization_forced"]`,
-`["simple_optimization"]` and `["phase4_optimization"]`; metadata files
+`["simple_optimization_derived"]`, `["simple_optimization"]` and
+`["phase4_optimization"]`; metadata files
 without the user's selection show `user selection: n/a (older metadata)`.
 
 **CATE charts (`004_cate`):** the scatter matrix and the response curves each
@@ -2533,6 +2639,16 @@ Modules: `C`, `D`, `E`, `E4`, `E5`, `D6` are in `evaluation.alpha_selection`
     matrix at or above which the coefficients `c(alpha)` are not trusted
     (Diag1 fires and Stage B adopts the linear model,
     `decision_reason = "basis_ill_conditioned"`).
+-   `BISECTION_TOL = 1e-12`, `BUDGET_TOL = 1e-10`, `MAX_BISECTION_STEPS = 60`:
+    the stopping rules of every search of the Phase 4 allocators (this module
+    and `optimization`), defined once so that the cost functions cannot
+    differ. A bisection on the treatment of a unit stops when its interval is
+    narrower than `BISECTION_TOL` times its upper end (times 1 when the upper
+    end is below 1), which takes about 40 halvings. The search for the
+    multiplier `mu` stops when the money spent is within `BUDGET_TOL` times
+    the budget. `MAX_BISECTION_STEPS` bounds every such loop, including the
+    doubling / halving that brackets `mu`, which therefore covers marginal
+    ROIs from `2 ** -60` to `2 ** 60` (about `1e-18` to `1e18`).
 
 ### Function: `validate_family`
 
@@ -2946,7 +3062,7 @@ allocates a positive amount to every `theta_t > 0` unit.
 
 ### Function: `roi_cap`
 
-#### `roi_cap(family, alpha, theta, threshold_roi, t_ref=None, t_upper=None, tol=1e-12, max_iter=200) -> np.ndarray`
+#### `roi_cap(family, alpha, theta, threshold_roi, t_ref=None, t_upper=None, tol=1e-12, max_iter=60) -> np.ndarray`
 
 The ROI cap `T_t^r` of the saturation-aware optimizer. Because
 `ROI_t(T) = theta_t fbar(T) / T` is strictly decreasing, `ROI_t(T) >= r` is
@@ -2956,7 +3072,8 @@ fbar'(0) <= r` (or `theta_t <= 0`), and otherwise the unique root of
 `theta_t fbar(T) / T = r`, found by a vectorized bisection. With `t_upper`
 (normally `T_bar_t`) a unit whose `ROI_t(t_upper) >= r` gets `inf` instead of
 the exact root (the cap does not bind below `t_upper`, so `min(T_bar_t,
-T_t^r)` is unaffected). Raises `ValueError` for `threshold_roi < 0`.
+T_t^r)` is unaffected). `tol` and `max_iter` default to `BISECTION_TOL` and
+`MAX_BISECTION_STEPS`. Raises `ValueError` for `threshold_roi < 0`.
 
 ### Function: `marginal_roi_cap`
 
@@ -2991,13 +3108,25 @@ cap. `_allocation_from_lambda` is the backward-compatible name.
 
 ### Class: `BudgetSolution`
 
-Dataclass returned by `solve_budget_allocation`: `allocation`, `mu` (`mu*`;
-`0` when every unit sits at its cap), `budget` (`K'`), `spent`, `all_at_cap`,
-`n_iter`.
+Dataclass returned by `solve_budget_allocation`: `allocation`, `mu` (the
+multiplier of the budget at the optimum: `mu*`, or `nu*` with `roi_weight`;
+`0` when the budget does not bind), `budget` (`K'`), `spent`, `all_at_cap`
+(whether the budget does not bind and every unit with `theta_t > 0` sits at
+its cap), `n_iter`.
+
+### Function: `positive_unit_cost`
+
+#### `positive_unit_cost(unit_cost, shape) -> np.ndarray`
+
+Returns `unit_cost` (a scalar, or one value per unit) as one value per unit
+of the given `shape`. The unit cost `c_t` is the money one unit of the
+treatment of unit `t` costs and every solver divides by it, so a value that
+is not finite or is `<= 0` raises `ValueError` (an error of the caller, not a
+unit to skip).
 
 ### Function: `solve_budget_allocation`
 
-#### `solve_budget_allocation(family, alpha, theta, budget, caps, t_ref=None, tol=1e-10, max_iter=400) -> BudgetSolution`
+#### `solve_budget_allocation(family, alpha, theta, budget, caps, t_ref=None, tol=1e-10, max_iter=60, unit_cost=None, roi_offset=None, roi_weight=None) -> BudgetSolution`
 
 Solves `max sum_t theta_t fbar(T_t)` s.t. `sum_t T_t <= K'`,
 `0 <= T_t <= cap_t` in **one KKT pass**: `mu* = 0` if `g(0) = sum_t cap_t <=
@@ -3006,14 +3135,37 @@ T_t*(mu)` is continuous and nonincreasing) by a geometric bracket followed by
 bisection in `log mu`. The KKT condition `theta_t fbar'(T_t*) = mu*` holds
 exactly for every interior unit by construction. No greedy iteration.
 
+With `unit_cost` (`c_t > 0` per unit, the money one unit of the treatment of
+unit `t` costs; `None` = the treatment is the money) the budget counts money,
+`sum_t c_t T_t <= K'`: the KKT condition becomes
+`theta_t fbar'(T_t*) = mu* c_t`, i.e. `T_t*(mu)` is `kkt_allocation` with
+`theta_t / c_t`, `g(mu) = sum_t c_t T_t*(mu)`, and `mu*` is the common
+marginal ROI per unit of money. `caps` and the returned allocation stay in
+units of the treatment; `BudgetSolution.spent` is in the units of `budget`.
+A `unit_cost` that is not finite and positive raises `ValueError`
+(`positive_unit_cost`). `tol` and `max_iter` default to `BUDGET_TOL` and
+`MAX_BISECTION_STEPS`; `max_iter` bounds each of the three loops of the
+search for `mu` (doubling, halving, bisection).
+
+With `roi_offset` (`o_t > 0`) and `roi_weight` (`w_t > 0`), given together
+(one value per unit; a scalar is allowed), the units do not share one
+marginal ROI: at the optimum the marginal ROI of unit `t` is `o_t + nu w_t`,
+with one multiplier `nu >= 0` for all units. This is the KKT condition of
+`max sum_t (theta_t fbar(T_t) - o_t c_t T_t) / w_t` within the budget: with
+the break-even ROI `r_t` of a unit and its gross margin `m_t`, `o_t = r_t`
+and `w_t = 1 / m_t` maximize the incremental gross profit. `nu* = 0` when
+the budget does not bind (every unit then sits at the marginal ROI `o_t` or
+at its cap); `BudgetSolution.mu` holds `nu*`. Only one of the two arguments,
+or a value that is not finite and positive, raises `ValueError`.
+
 ### Function: `optimal_allocation`
 
-#### `optimal_allocation(family, alpha, theta, budget, t_max, tol=1e-9, max_iter=200, t_ref=None) -> np.ndarray`
+#### `optimal_allocation(family, alpha, theta, budget, t_max, tol=1e-9, max_iter=60, t_ref=None) -> np.ndarray`
 
 The allocation of `solve_budget_allocation` (kept for backward
 compatibility; `t_max` may be a scalar `T_bar` or a per-unit cap vector).
-`max_iter` is forwarded as `max(int(max_iter), 400)`; a non-positive budget,
-no positive cap or no positive `theta` returns an all-zero allocation.
+`tol` and `max_iter` are forwarded; a non-positive budget, no positive cap or
+no positive `theta` returns an all-zero allocation.
 
 With `t_ref` (scalar or per-row, in the same units as `alpha` and
 `t_max`) the objective is the **normalized** `sum_t theta_t fbar(T_t; alpha,
@@ -3866,32 +4018,59 @@ contain `model_name`, `df_1a`, `df_1b` and `model_obj`.
 Phase 4 budget optimization. Two optimizers live here and the orchestrator picks
 one per treatment (see the **Optimization modes** table): `optimize`, the
 simple ROI optimizer, and `optimize_saturation`, which allocates against the
-estimated saturation curve instead of a linear effect.
+estimated saturation curve instead of a linear effect. Both serve every
+treatment type, both count the cost of the treatment in money, and both take
+the ROI threshold either directly or from a gross margin.
 
 ### Function: `optimize`
 
-#### `optimize(df_1a_consolidated, treatment, treatment_amt, periods, threshold_roi=1.0, other_cost_variables=None, target_geo='all', target_item='all', outcome_col=None, **kwargs) -> None`
+#### `optimize(df_1a_consolidated, treatment, treatment_amt, periods, threshold_roi=1.0, other_cost_variables=None, target_geo='all', target_item='all', outcome_col=None, treatment_type='spend', gross_margin=None, threshold_record=None, **kwargs) -> None`
 
 The simple optimizer (`simple_optimization=True`; also the target of the
-Linear fallback and of the non-`spend` treatment types). Evaluates ROI
-per row (instance) across `periods`, cuts spend on rows with
-`ROI < threshold_roi`, writes the aggregated metrics to
+Linear fallback). Evaluates ROI per row (instance) across `periods` —
+incremental KPI / `treatment_amt`, the cost column of the treatment — cuts the
+rows with `ROI < threshold_roi`, writes the aggregated metrics to
 `optimization_metrics.csv`, and draws the `<prefix>_timeseries_spend_vs_est.png`
 overlays that highlight the date-aggregated optimized spend, followed by the
 `<prefix>_<outcome>.png` chart when `outcome_col` is given (red observed
 outcome vs blue projected outcome `Y + (KPI_opt - KPI)` — the same chart, in
 the same position of the HTML report, as under `optimize_saturation`) and the
-three before / after charts of `plot_before_after_charts` (a cut row loses its
+before / after charts of `plot_before_after_charts` (a cut row loses its
 spend and the incremental KPI that spend produced). The orchestrator passes
 `outcome_col=y_col`. `**kwargs` accepts `date_col`, `geo_col`, `item_col`,
 `sales_col`, `out_dir`.
 
+-   `threshold_roi` *(float or one value per row, default=1.0)*: one number,
+    or one threshold per row of the frame (the thresholds of a gross margin
+    column); a length other than the number of rows raises `ValueError`.
+-   `treatment_type` *(str, default='spend')*: for a type other than
+    `'spend'` the yearly summary also reports the treatment itself (a cut row
+    has treatment `0`), aggregated as `treatment_aggregation` says.
+-   `gross_margin` *(Optional[float or one value per row], default=None)*:
+    the gross margin `m`. When given, `optimization_metrics.csv` gains
+    `incremental_gross_profit_<treatment>` and
+    `optimized_incremental_gross_profit_<treatment>`
+    (`incremental_gross_profit`; a cut row earns `0`), the yearly summary its
+    two gross-profit columns, and the gross-profit chart is drawn.
+-   `threshold_record` *(Optional[Dict], default=None)*: where the threshold
+    comes from, for the threshold columns of `optimization_metrics.csv`
+    (`threshold_columns`).
+
+`optimization_metrics.csv` of the simple optimizer holds `treatment`,
+`other_cost_variables`, `target_geo`, `target_item`, the period, the
+threshold columns of `threshold_columns`, `treatment_type`,
+`total_cost_of_treatment_in_periods`,
+`optimized_total_cost_of_treatment_in_periods`,
+`reduction_of_cost_of_treatment`, `total_cost_of_other_cost_variables`,
+`increase_pct_of_total_cost_of_other_cost_variables` and, with a gross
+margin, the two gross-profit columns.
+
 ### Function: `plot_before_after_charts`
 
-#### `plot_before_after_charts(df_ts, date_col, prefix, title_prefix, spend_col, opt_spend_col, kpi_col, opt_kpi_col, opt_dir, threshold_roi=None, start_date=None, end_date=None) -> None`
+#### `plot_before_after_charts(df_ts, date_col, prefix, title_prefix, spend_col, opt_spend_col, kpi_col, opt_kpi_col, opt_dir, threshold_roi=None, start_date=None, end_date=None, threshold_roi_type=None, profit_col=None, opt_profit_col=None) -> None`
 
 Writes, for one dimension (`<prefix>` is `total`, `geo_<geo>` or
-`item_<item>`), the three before / after charts shared by both optimizers.
+`item_<item>`), the before / after charts shared by both optimizers.
 Each is two line charts stacked vertically — **before** the optimization on top,
 **after** it below — on an **identical vertical scale**, with the optimization
 period shaded in translucent light green (legend entry `Optimization Period`)
@@ -3902,18 +4081,24 @@ and its edges marked by dashed vertical lines:
 | `<prefix>_timeseries_spend_before_after.png` (`plot_spend_before_after`) | Purple: actual spend | Dark green: optimized spend |
 | `<prefix>_timeseries_incremental_effect_before_after.png` (`plot_incremental_effect_before_after`) | Red: estimated incremental KPI of the actual spend | Blue: incremental KPI under the optimized spend |
 | `<prefix>_timeseries_roi_before_after.png` (`plot_roi_before_after`) | Red: ROI per date = incremental KPI / spend of the date (`0` when the spend is `0`) | Blue: optimized incremental KPI / optimized spend; the ROI threshold is a dotted reference line on both panels |
+| `<prefix>_timeseries_incremental_gross_profit_before_after.png` (`plot_gross_profit_before_after`; only with `profit_col` and `opt_profit_col`, i.e. when a gross margin was given) | Red: incremental gross profit of the actual spend | Blue: incremental gross profit under the optimized spend |
+
+The colours follow one rule: a quantity the optimizer **decides** (spend,
+treatment) is purple before and green after; a quantity that **results** from
+the decision (incremental KPI, ROI, gross profit, outcome) is red before and
+blue after. "Spend" is the cost of the treatment in money for every treatment
+type (`treatment_spend_cols`).
 
 Every panel uses the shared `007_optimization` geometry: the margins are fixed
 in inches, so each panel has exactly the width and x-axis layout (Monday ticks,
 `%Y/%m/%d` labels) of `<prefix>_timeseries_spend_vs_est.png` and the dates of
-all charts line up when the HTML report stacks them. Every panel of the three
-charts — spend, incremental effect and ROI alike — is exactly **half the
-height** of `spend_vs_est` (24 x 5 in, same vertical scale and tick layout), so
-each before / after pair is as tall as one single-panel chart and can be taken
-in at a glance. The HTML tabs `007_optimization` and
-`roi_output_007_optimization (<treatment>)` show the three charts in this
-order, below the optimization chart and above the yearly matrix, following the
-dimension dropdown.
+all charts line up when the HTML report stacks them. Every panel of these
+charts is exactly **half the height** of `spend_vs_est` (24 x 5 in, same
+vertical scale and tick layout), so each before / after pair is as tall as one
+single-panel chart and can be taken in at a glance. The HTML tabs
+`007_optimization` and `roi_output_007_optimization (<treatment>)` show the
+charts in this order, below the optimization chart and above the yearly
+matrix, following the dimension dropdown.
 
 ### Function: `plot_spend_before_after`
 
@@ -3958,34 +4143,65 @@ under the optimized spend) in place of the spend columns and no
 
 ### Function: `plot_roi_before_after`
 
-#### `plot_roi_before_after(df_ts, date_col, spend_col, opt_spend_col, kpi_col, opt_kpi_col, out_path, title_prefix, threshold_roi=None, start_date=None, end_date=None) -> None`
+#### `plot_roi_before_after(df_ts, date_col, spend_col, opt_spend_col, kpi_col, opt_kpi_col, out_path, title_prefix, threshold_roi=None, start_date=None, end_date=None, threshold_roi_type=None) -> None`
 
 Writes `<prefix>_timeseries_roi_before_after.png`: the ROI of every date
 before the optimization (red, top; `kpi_col / spend_col`, `0` when the spend
 is `0`) and after it (blue, bottom; `opt_kpi_col / opt_spend_col`), with
-`threshold_roi` drawn as a dotted reference line on both panels. The panels
-are **half the height** of `spend_vs_est`, like the incremental-effect
-chart. Nothing is written when one of the four value columns is missing.
+`threshold_roi` drawn as a dotted reference line on both panels. The legend
+entry of the line names what the threshold bounds when `threshold_roi_type`
+is given (the saturation-aware optimizer): `ROI threshold = <r> (average:
+bounds the ROI of every unit)` or `(marginal: bounds the marginal ROI of every
+unit)`. A threshold that differs by row (a gross margin column) has no single
+line; the title then reads `Threshold=per row`. The panels are **half the
+height** of `spend_vs_est`, like the incremental-effect chart. Nothing is
+written when one of the four value columns is missing.
 
 **Parameters:** as `plot_spend_before_after` (spend columns) plus `kpi_col`
 / `opt_kpi_col` as in `plot_incremental_effect_before_after`; no
 `spend_label`.
 
+### Function: `plot_gross_profit_before_after`
+
+#### `plot_gross_profit_before_after(df_ts, date_col, profit_col, opt_profit_col, out_path, title_prefix, threshold_roi=None, start_date=None, end_date=None) -> None`
+
+Writes `<prefix>_timeseries_incremental_gross_profit_before_after.png`: the
+incremental gross profit (`incremental_gross_profit`) of the actual spend
+(red, top) and under the optimized spend (blue, bottom) on an identical
+vertical scale — the layout, panel size and colours of the incremental-effect
+chart. The values can be negative. Nothing is written when a column is
+missing; `plot_before_after_charts` calls it only when a gross margin was
+given.
+
+**Parameters:** as `plot_incremental_effect_before_after`, with `profit_col`
+/ `opt_profit_col` in place of the KPI columns.
+
 ### Function: `yearly_summary_frame`
 
-#### `yearly_summary_frame(df_work, treatment, date_col, geo_col, item_col, spend_col, opt_spend_col, kpi_col, opt_kpi_col) -> pd.DataFrame`
+#### `yearly_summary_frame(df_work, treatment, date_col, geo_col, item_col, spend_col, opt_spend_col, kpi_col, opt_kpi_col, treatment_col=None, opt_treatment_col=None, treatment_agg=None, weight_col=None, profit_col=None, opt_profit_col=None) -> pd.DataFrame`
 
 Builds the yearly before / after summary behind
 `optimization_yearly_summary.csv` (columns `YEARLY_SUMMARY_COLUMNS`:
 `treatment`, `dimension`, `level`, `year`, `spend_before`,
 `incremental_kpi_before`, `roi_before`, `spend_after`,
-`incremental_kpi_after`, `roi_after`): for every dimension (`total`, each
+`incremental_kpi_after`, `roi_after`, `treatment_aggregation`,
+`treatment_before`, `treatment_after`, `incremental_gross_profit_before`,
+`incremental_gross_profit_after`): for every dimension (`total`, each
 geo, each item) and every calendar year of the frame plus a `Total` row,
 the spend, the incremental KPI and their ratio before the optimization (the
 actual columns) and after it (the optimized columns; a ratio is `0` when the
 spend is `0`). Rows outside the optimization period keep their actual
 values in the optimized columns, so the yearly totals describe the whole
 data set like the time-series charts do. A missing column counts as `0`.
+
+The three treatment columns are filled for a non-spend treatment only
+(`treatment_col`, `opt_treatment_col` and `treatment_agg` given): the
+treatment itself in its own unit, aggregated as `treatment_agg` says — the
+sum for impressions, the mean with the actual sales (`weight_col`) as weights
+for a `percentage` or a `price` gap (the plain mean when the weights add up to
+`0`). The two gross-profit columns are filled when `profit_col` and
+`opt_profit_col` are given (a gross margin). The columns stay empty
+otherwise.
 
 **Parameters:**
 
@@ -3997,6 +4213,14 @@ data set like the time-series charts do. A missing column counts as `0`.
 -   `spend_col` / `opt_spend_col` *(str)*: Actual / optimized spend columns.
 -   `kpi_col` / `opt_kpi_col` *(str)*: Actual / optimized incremental KPI
     columns.
+-   `treatment_col` / `opt_treatment_col` *(Optional[str], default=None)*:
+    Actual / optimized treatment columns of a non-spend treatment.
+-   `treatment_agg` *(Optional[str], default=None)*: `TREATMENT_AGG_SUM` or
+    `TREATMENT_AGG_WEIGHTED_MEAN` (`treatment_aggregation`).
+-   `weight_col` *(Optional[str], default=None)*: The actual sales, the
+    weights of the weighted mean.
+-   `profit_col` / `opt_profit_col` *(Optional[str], default=None)*:
+    Incremental gross profit before / after the optimization.
 
 ### Function: `write_yearly_summary`
 
@@ -4007,6 +4231,90 @@ Writes `yearly_summary_frame(df_work, **kwargs)` as `YEARLY_SUMMARY_CSV`
 created if needed) and returns the CSV path. Both optimizers call it; the
 HTML report renders the file as the yearly matrix under the before / after
 charts.
+
+### Function: `treatment_aggregation`
+
+#### `treatment_aggregation(treatment_type) -> Optional[str]`
+
+How the treatment of several rows becomes one number on the treatment chart
+and in the yearly summary: `TREATMENT_AGG_SUM` for `'impressions'`,
+`TREATMENT_AGG_WEIGHTED_MEAN` (the mean with the actual sales as weights) for
+`'price'` and `'percentage'` — a rate or a price gap does not add up — and
+`None` for `'spend'`, whose treatment is the spend that is reported already.
+
+### Function: `threshold_from_margin`
+
+#### `threshold_from_margin(gross_margin, treatment_type) -> np.ndarray`
+
+The break-even ROI threshold `r` of a gross margin `m` with `0 < m < 1` (a
+number or an array), with the outcome in net sales (sales after discounts):
+
+| `treatment_type` | `r` | Why |
+| :--- | :--- | :--- |
+| `'spend'`, `'impressions'` | `1 / m` | The cost is paid outside the sales: one unit of cost breaks even at `1 / m` units of incremental sales. |
+| `'price'`, `'percentage'` (`DISCOUNT_TREATMENT_TYPES`) | `(1 - m) / m` | The cost `C` is a discount that the net sales `S` already exclude. Without the discount the sales would be `S + C` and the cost of goods `(1 - m)(S + C)`, so the gross profit is `m S - (1 - m) C`. |
+
+`threshold_formula(treatment_type)` returns the formula as text (`'1 / m'` or
+`'(1 - m) / m'`), as recorded in `metadata.json` and
+`optimization_metrics.csv`.
+
+### Function: `margin_from_threshold`
+
+#### `margin_from_threshold(threshold, treatment_type) -> np.ndarray`
+
+The gross margin `m` whose break-even ROI is the threshold `r` (a number or
+an array), the inverse of `threshold_from_margin`: `m = 1 / r` for `'spend'`
+/ `'impressions'` and `m = 1 / (1 + r)` for `'price'` / `'percentage'`. A
+threshold and a gross margin are therefore the same number in two forms. For
+`r = 0` it returns `inf` for `'spend'` / `'impressions'` (no margin breaks
+even at a threshold of 0) and `1` for `'price'` / `'percentage'`.
+
+### Function: `threshold_formula`
+
+#### `threshold_formula(treatment_type) -> str`
+
+The formula of `threshold_from_margin` as text; see there.
+
+### Function: `incremental_gross_profit`
+
+#### `incremental_gross_profit(incremental_kpi, cost, gross_margin, treatment_type) -> np.ndarray`
+
+The incremental gross profit of every row: `m * KPI - cost` for `'spend'` /
+`'impressions'` and `m * KPI - (1 - m) * cost` for `'price'` / `'percentage'`
+(the derivation is in `threshold_from_margin`; a row whose ROI equals the
+threshold of its margin earns `0`). `gross_margin` is one number or one value
+per row.
+
+### Function: `discount_cost_matches_sales`
+
+#### `discount_cost_matches_sales(sales, rate, cost) -> np.ndarray`
+
+One boolean per row: whether the cost column equals `sales * d / (1 - d)`,
+the money a discount at the rate `d` on **all** sales of the row gives away
+(`sales` are the sales after the discount; this is what
+`features.create_amount_from_pct` computes). Two
+values match when they differ by at most `COST_FORMULA_TOLERANCE = 1e-6` times
+the larger of them; a row with `d = 0` and no cost matches, a row with a
+missing value or with a rate of 1 or more does not. The orchestrator runs it
+on the cost column of a `'percentage'` treatment to select the cost function
+(see `COST_FUNCTIONS`).
+
+### Function: `threshold_columns`
+
+#### `threshold_columns(threshold, gross_margin, treatment_type, record=None) -> Dict[str, Any]`
+
+The columns of `optimization_metrics.csv` that describe the threshold of the
+rows a metrics row aggregates: `threshold_roi` (the median; every row shares
+one value unless the threshold or the margin is a column),
+`threshold_roi_min`, `threshold_roi_max`, `threshold_roi_source`
+(`'opt_threshold_roi'`, `'opt_gross_margin'` or `'default'`, from
+`record['source']`), `threshold_roi_column` (the threshold column, from
+`record['threshold_roi_column']`), `threshold_roi_formula`, `gross_margin`
+(median) with `gross_margin_min` / `gross_margin_max`, `gross_margin_column`,
+and `implied_gross_margin`: without a margin, the gross margin at which the
+median threshold is the break-even point (`margin_from_threshold`: `1 / r`
+for `'spend'` / `'impressions'`, empty when `r < 1` because no margin below 1
+gives it; `1 / (1 + r)` for `'price'` / `'percentage'`).
 
 ### Constants
 
@@ -4021,6 +4329,29 @@ charts.
     (the support cap is the cell maximum).
 -   `REALLOCATE_WITHIN = ('all', 'date')`: the values of
     `optimization.reallocate_within`.
+-   `COST_FUNCTIONS = (COST_TREATMENT, COST_FIXED_UNIT, COST_SALES_COUPLED)`:
+    how the saturation-aware optimizer turns the treatment `T_t` of a unit
+    into money `C_t(T_t)`. `COST_TREATMENT = 'treatment'`: the treatment is the
+    money (`'spend'`). `COST_FIXED_UNIT = 'fixed_unit_cost'`: `C_t(T) = c_t T`
+    with the unit cost of the row, `c_t` = actual cost / actual treatment.
+    `COST_SALES_COUPLED = 'sales_coupled'`: a discount on all sales of the
+    row, `C_t(T) = S_t(T) d / (1 - d)` with the sales
+    `S_t(T) = S_t(0) + theta_t fbar(T)` and `d = T / scale_t` (`scale_t = 1`
+    for a rate, the benchmark price for a price gap). The orchestrator selects
+    the function; there is no setting for it (see `optimize_saturation`).
+-   `DISCOUNT_TREATMENT_TYPES = ('price', 'percentage')`: the treatment types
+    whose cost is a discount that the net sales already exclude.
+-   `TREATMENT_AGG_SUM = 'sum'` and
+    `TREATMENT_AGG_WEIGHTED_MEAN = 'sales_weighted_mean'`: the values of
+    `treatment_aggregation`.
+-   `MAX_DISCOUNT_SHARE = 0.999`: the largest share of the reference price
+    that the sales-coupled allocator lets a discount reach (`d / (1 - d)` has
+    a pole at `1`). Input rates are below 1 already (a `'percentage'` of 1 or
+    more is rejected); the bound matters for a `'price'` treatment whose
+    benchmark differs by row inside a geo × item cell, where the support cap
+    (the largest gap of the cell) can exceed the benchmark of another row.
+-   `COST_FORMULA_TOLERANCE = 1e-6`: relative tolerance of
+    `discount_cost_matches_sales`.
 
 ### Function: `compute_budget`
 
@@ -4031,7 +4362,7 @@ Raises `ValueError` if `budget_increment < -1`.
 
 ### Function: `optimize_saturation`
 
-#### `optimize_saturation(df_1a_consolidated, treatment, treatment_amt, periods, family, alpha, theta, gain=None, budget_increment=0.0, threshold_roi=1.0, other_cost_variables=None, target_geo='all', target_item='all', outcome_col=None, t_ref=None, budget_mode='fixed', budget_reallocate=True, opt_geos=None, opt_items=None, cap_quantile=1.0, reallocate_within='all', threshold_roi_type='average', **kwargs) -> pd.DataFrame`
+#### `optimize_saturation(df_1a_consolidated, treatment, treatment_amt, periods, family, alpha, theta, gain=None, budget_increment=0.0, threshold_roi=1.0, other_cost_variables=None, target_geo='all', target_item='all', outcome_col=None, t_ref=None, budget_mode='fixed', budget_reallocate=True, opt_geos=None, opt_items=None, cap_quantile=1.0, reallocate_within='all', threshold_roi_type='average', treatment_type='spend', cost_function='treatment', cost_scale_col=None, gross_margin=None, threshold_record=None, cost_record=None, **kwargs) -> pd.DataFrame`
 
 Runs the saturation-aware allocation and writes the optimization CSV and charts
 to `<out_dir>/007_optimization/`. Returns a **copy** of the input frame with the
@@ -4045,33 +4376,72 @@ row, also one without spend); the support cap
 `T_bar_t = max(Q_q(cell_t), T_t^actual)` is the `cap_quantile`-quantile `q` of
 the positive actual treatment within the unit's geo × item cell (over the
 whole frame; `q = 1.0`, the default, is the cell maximum) floored at the
-unit's own actual spend (`_cell_cap`); `Z_0 = {t : theta_t <= 0}` always gets
-`0`; `K = (1 + budget_increment) sum_t T_t^actual` over all target units and
-`K_+` the same without `Z_0`. The ROI threshold `r = threshold_roi` (default
-`1.0`) is the per-unit cap `T_t^r`: the largest `T` at which the ROI of the
-unit, `theta_t fbar(T) / T`, is `>= r` (`threshold_roi_type='average'`, the
-default; `roi_cap`) or at which its marginal ROI, `theta_t fbar'(T)`, is
-`>= r` (`'marginal'`; `marginal_roi_cap`), and
-`T_bar_t^eff = min(T_bar_t, T_t^r)`. The solve is one KKT pass
-(`allocate_saturation_budget` → `saturation.solve_budget_allocation`) over all
+unit's own actual treatment (`_cell_cap`); `Z_0 = {t : theta_t <= 0}` always
+gets `0`. The budget and the ROI count **money**: `C_t(T)` is the cost of the
+treatment `T` of unit `t` (see the cost functions below; `C_t(T) = T` for a
+`'spend'` treatment), `K = (1 + budget_increment) sum_t C_t^actual` over all
+target units and `K_+` the same without `Z_0`. The ROI threshold
+`r = threshold_roi` (default `1.0`) is the per-unit cap `T_t^r`: the largest
+`T` at which the ROI of the unit, `theta_t fbar(T) / C_t(T)`, is `>= r`
+(`threshold_roi_type='average'`, the default) or at which its marginal ROI,
+`theta_t fbar'(T) / C_t'(T)`, is `>= r` (`'marginal'`), and
+`T_bar_t^eff = min(T_bar_t, T_t^r)`. The solve is one KKT pass over all
 units (`reallocate_within='all'`) or one per date with the per-date budget
-`K_d = (1 + budget_increment) sum_{t in d} T_t^actual`
+`K_d = (1 + budget_increment) sum_{t in d} C_t^actual`
 (`reallocate_within='date'`; no cross-day movement). No carryover is
-modelled: the response of a row depends on that row's spend only, which is
-what makes the per-row KKT allocation exact.
+modelled: the response of a row depends on that row's treatment only, which
+is what makes the per-row KKT allocation exact.
 
--   `budget_mode='fixed'`, `budget_reallocate=True` (default): `K' = K`, caps
-    `T_bar_t^eff`;
--   `budget_mode='fixed'`, `budget_reallocate=False`: `K' = K_+`,
-    caps `T_bar_t`, then `T_t* = min(T_t^(1), T_t^r)` without redistribution;
+-   `budget_mode='fixed'`: one KKT solve within the budget `K' = K`
+    (`budget_reallocate=True`, the default) or `K' = K_+`
+    (`budget_reallocate=False`).
+    -   `'average'`: the funded units below their caps share one marginal
+        ROI `mu` (the largest incremental outcome within the budget). The
+        caps are `T_bar_t^eff`; with `budget_reallocate=False` they are
+        `T_bar_t`, and then `T_t* = min(T_t^(1), T_t^r)` without
+        redistribution.
+    -   `'marginal'`: unit `t` gets the marginal ROI `r_t + nu / m_t`, with
+        one `nu >= 0` for all units and `m_t` the gross margin at which the
+        threshold `r_t` of the unit is the break-even ROI
+        (`margin_from_threshold`). This is the largest incremental gross
+        profit `sum_t m_t (theta_t fbar(T_t) - r_t C_t(T_t))` within the
+        budget; with one threshold for all units it is one common `mu`. The
+        caps are `T_bar_t^eff`, and every funded unit keeps a marginal ROI
+        of `r_t` or more, so nothing is cut afterwards.
 -   `budget_mode='roi_target'`: `T_t* = T_bar_t^eff` (`theta_t > 0`), no
-    budget (`r > 0` required).
+    budget (`r > 0` required). With `'marginal'` this is the largest
+    incremental gross profit on `0 <= T_t <= T_bar_t`.
 
-`sum_t T_t* <= K` and `T_t* <= T_bar_t` always hold. Rows outside the target
-set keep their pre-optimization values in the `optimized_*` columns. With
-`threshold_roi_type='marginal'` the allocation of `roi_target` maximizes
-`sum_t (theta_t fbar(T_t) - r T_t)` on `0 <= T_t <= T_bar_t`, and the one of
-`fixed` with `budget_reallocate=True` maximizes it within `K`.
+`sum_t C_t(T_t*) <= K` and `T_t* <= T_bar_t` always hold. Rows outside the
+target set keep their pre-optimization values in the `optimized_*` columns.
+A threshold and its gross margin are the same number in two forms
+(`threshold_from_margin`, `margin_from_threshold`), so a threshold per row
+and the gross margin per row with the corresponding values give the same
+allocation. Under `fixed` with `'marginal'`, thresholds that differ by unit
+must all be greater than 0 (`ValueError` otherwise: a threshold of 0 has no
+break-even gross margin).
+
+**Cost functions** (`cost_function`, one of `COST_FUNCTIONS`):
+
+| `cost_function` | `C_t(T)` | Solver | Used by the orchestrator for |
+| :--- | :--- | :--- | :--- |
+| `'treatment'` (default) | `T` | `allocate_saturation_budget` | `'spend'`. |
+| `'fixed_unit_cost'` | `c_t T`, `c_t` = actual cost / actual treatment of the row (`treatment_amt` / `treatment`) | `allocate_saturation_budget(unit_cost=c_t)` | `'impressions'`; `'price'` with a cost column given by the caller; `'percentage'` whose cost column is not `sales * d / (1 - d)` on every row (a coupon that part of the sales redeems, a rebate, a rounded amount). |
+| `'sales_coupled'` | `S_t(T) d / (1 - d)`, `S_t(T) = S_t(0) + theta_t fbar(T)`, `S_t(0) = max(S_t^actual - theta_t fbar(T_t^actual), 0)`, `d = T / scale_t` | `allocate_sales_coupled_budget` | `'price'` whose cost the pipeline built from `sales_col` (`scale_t` = the benchmark price, `cost_scale_col`); `'percentage'` whose cost column equals `sales * d / (1 - d)` on every row (`discount_cost_matches_sales`; `scale_t = 1`). Both need `y_col == sales_col`, and a lagged treatment never gets it. |
+
+`'fixed_unit_cost'` reproduces the actual cost of every unit exactly and
+keeps the closed-form KKT solver (everything holds with `theta_t / c_t` in the
+place of `theta_t`). `'sales_coupled'` lets the cost follow the sales that the
+discount itself moves; it needs `t_ref` and `sales_col`.
+
+With a cost function other than `'treatment'` a row is an allocation unit only
+where the data give the cost of its treatment, i.e. where both its actual
+treatment and its actual cost are positive (and, under `'sales_coupled'`, its
+scale is valid and its discount below `MAX_DISCOUNT_SHARE`). Every other row
+of the target set **keeps its actual treatment**: a row without treatment
+stays without — no new discount, no new delivery — because the data do not say
+what its treatment would cost. For `'spend'` every row of the target set is a
+unit, as before: Phases 1–3 estimate the response to spend directly.
 
 `t_ref` is `T_ref` in **raw** treatment units (a scalar, or
 one value per row: `saturation.raw_scale_reference(T_ref, c_i)`). With it the
@@ -4082,19 +4452,27 @@ fbar(T; alpha_i, c T_ref)` with unit gain — the KKT inversion carries
 always passes it; `t_ref=None` keeps the pre-normalization `gain * f`
 objective for legacy call sites.
 
-> [!IMPORTANT]
-> Only `treatment_type='spend'` is supported. The allocator budgets the
-> treatment column directly, which presupposes `g(T) = T`. For
-> `'percentage'`, `'impressions'` and `'price'` the orchestrator routes to
-> [`optimization.optimize`](#function-optimize) instead — see the
-> **Optimization modes** table.
-
+Further arguments: `threshold_roi` is one number or one value per row (a
+threshold column, or the thresholds of a gross margin column; every unit is
+then capped by its own `r_t`); `treatment_type` decides how the treatment
+chart and the yearly summary aggregate the treatment
+(`treatment_aggregation`), how the gross profit counts the cost and which
+gross margin a threshold stands for (`margin_from_threshold`);
+`gross_margin` (one number or one value per row) adds
+the incremental gross profit before and after the optimization to the frame,
+the metrics, the yearly summary and the charts; `threshold_record` and
+`cost_record` are written to `optimization_metrics.csv` (`threshold_columns`;
+`cost_column`, `n_rows_cost_formula_checked`, `n_rows_cost_formula_match`).
 `**kwargs` accepts `date_col`, `geo_col`, `item_col`, `sales_col`, `out_dir`.
 
 **Raises:**
 
--   `ValueError`: On an unknown `budget_mode`, `reallocate_within` or
-    `threshold_roi_type`, or a `cap_quantile` outside `(0, 1]`.
+-   `ValueError`: On an unknown `budget_mode`, `reallocate_within`,
+    `threshold_roi_type` or `cost_function`, a `cap_quantile` outside
+    `(0, 1]`, a cost function other than `'treatment'` without the cost
+    column `treatment_amt` in the frame (a treatment that is not money has no
+    cost without it), or `'sales_coupled'` without `t_ref`, without
+    `sales_col` or with a `cost_scale_col` that is not a column.
 
 **`optimization_metrics.csv` ** — one row per geo / item / `all`
 combination of the target units over `periods`, with the existing columns
@@ -4110,29 +4488,41 @@ the estimate unless the normalization made `alpha_i` vary), `alpha_hat_min`,
 units over the aggregated rows, empty without `t_ref`),
 `budget_increment`, and the KKT allocation statistics
 `threshold_roi_type`, `budget_mode`, `budget_reallocate`, `reallocate_within`,
-`cap_quantile`, `assumptions` (`no_carryover`), `K`, `K_out`, `unspent_budget`,
-`marginal_roi_at_optimum` (with `marginal_roi_at_optimum_min` / `_max`: under
+`cap_quantile`, `assumptions` (`no_carryover`), `budget` (the budget `K`),
+`allocated_cost` (the cost of the optimized allocation), `unspent_budget`,
+`marginal_roi_at_optimum` (the smallest marginal ROI among the funded units
+of a solve; with `marginal_roi_at_optimum_min` / `_max`: under
 `reallocate_within='date'` the main column is the **median** of the per-date
-`mu_d*` and the two others their range; all equal to `mu*` under `'all'`),
+values and the two others their range; all three are equal under `'all'`),
 `n_units`, `n_units_excluded_negative_roi`,
-`n_units_capped_by_roi`, `n_units_at_support_cap`. `K`, `K_out`,
-`unspent_budget` and the counts are aggregated over the units of that row (a
-geo row may show a negative `unspent_budget` when budget was reallocated into
-it); `threshold_roi_type`, `budget_mode`, the scope and `mu*` describe the
-whole problem; `K`,
-`unspent_budget`, `budget_increment` and `budget_reallocate` are empty under
-`roi_target`.
+`n_units_capped_by_roi`, `n_units_at_support_cap`. `budget`,
+`allocated_cost`, `unspent_budget` and the counts are aggregated over the
+units of that row (a geo row may show a negative `unspent_budget` when budget
+was reallocated into it); `threshold_roi_type`, `budget_mode`, the scope and
+`marginal_roi_at_optimum` describe the whole problem; `budget`,
+`unspent_budget`, `marginal_roi_at_optimum`, `budget_increment` and
+`budget_reallocate` are empty under
+`roi_target`. `budget` and `allocated_cost` are in money (the cost of the
+allocation units). The columns that follow describe the cost and the threshold:
+`treatment_type`, `cost_function`, `n_rows_fixed_zero_treatment` (rows of the
+target set kept without treatment), `n_rows_fixed_no_cost` (rows kept at their
+actual treatment because the data give no cost for it), the `cost_record`
+columns, the threshold columns of `threshold_columns` and, with a gross
+margin, `incremental_gross_profit_<t>` and
+`optimized_incremental_gross_profit_<t>`.
 
 **Charts written** — for every geo, every item and the total (`<prefix>` is
-`geo_<geo>`, `item_<item>` or `total`):
+`geo_<geo>`, `item_<item>` or `total`), the same set for every treatment
+type:
 
 | File | Lines |
 | :--- | :--- |
-| `<prefix>_original_vs_optimal_treatment.png` | Purple: original treatment. Green: optimal treatment. |
+| `<prefix>_original_vs_optimal_treatment.png` | Purple: original treatment. Green: optimal treatment. The treatment in its own unit: the sum per date for `'spend'` and `'impressions'`, the mean per date with the actual sales as weights for `'percentage'` and `'price'` (the y axis says which). |
 | `<prefix>_<outcome_col>.png` | Red: original KPI. Blue: estimated total KPI with optimal treatment (`Y + (KPI_opt - KPI)`). Shared with the simple optimizer (`optimize(..., outcome_col=...)`), which draws the identical chart so the HTML report shows it in the same position for both. |
-| `<prefix>_timeseries_spend_before_after.png`, `<prefix>_timeseries_incremental_effect_before_after.png`, `<prefix>_timeseries_roi_before_after.png` | The before / after set shared with the simple optimizer, see [`plot_before_after_charts`](#function-plot_before_after_charts). The former `<prefix>_incremental_effect.png` is superseded by the incremental-effect chart of this set. |
+| `<prefix>_timeseries_spend_before_after.png`, `<prefix>_timeseries_incremental_effect_before_after.png`, `<prefix>_timeseries_roi_before_after.png`, and with a gross margin `<prefix>_timeseries_incremental_gross_profit_before_after.png` | The before / after set shared with the simple optimizer, see [`plot_before_after_charts`](#function-plot_before_after_charts). The spend is the cost of the treatment in money. The former `<prefix>_incremental_effect.png` is superseded by the incremental-effect chart of this set. |
 
-The two-line charts share the same axes (x: `Date`, y: `Amount`), use the same
+The two-line charts share the same axes (x: `Date`, y: `Amount`, or the name
+of the treatment and its aggregation for a non-spend treatment), use the same
 panel geometry as every other `007_optimization` chart and shade the
 optimization period in translucent light green (legend entry `Optimization
 Period`) with dashed vertical lines at its boundaries — as does every chart
@@ -4146,9 +4536,10 @@ of `007_optimization`, including the simple optimizer's
 | `optimized_<treatment>` | Allocated treatment, **raw units** |
 | `optimized_<treatment>_transformed` | `fbar(T*; alpha, T_ref)` on the Phases 1–3 scale (`gain * f(T*; alpha)` without `t_ref`) |
 | `optimized_incremental_KPI_<treatment>` | KPI under the optimized allocation |
-| `optimized_<treatment>_spend` | Allocated spend amount (fixed column name; `g(T) = T`, so it equals the allocated treatment for the target units and the actual `treatment_amt` elsewhere) |
-| `optimized_roi_<treatment>` | ROI under the optimized allocation (`0` where the optimized spend is `0`) |
+| `optimized_<treatment>_spend` | Cost of the allocated treatment in money, `C_t(T_t*)` (fixed column name). For `'spend'` it equals the allocated treatment; rows that are not allocation units keep their actual `treatment_amt`. |
+| `optimized_roi_<treatment>` | ROI under the optimized allocation, incremental KPI / cost (`0` where the optimized cost is `0`) |
 | `optimized_<outcome_col>` | `Y + (KPI_opt - KPI)`, the projected outcome; written only when `outcome_col` is given (the orchestrator passes `y_col`) |
+| `incremental_gross_profit_<treatment>`, `optimized_incremental_gross_profit_<treatment>` | Incremental gross profit of every row before / after the optimization (`incremental_gross_profit`); written only with `gross_margin` |
 
 > [!NOTE]
 > The consolidated CSV carries **raw treatment units** throughout. The fitted
@@ -4157,38 +4548,87 @@ of `007_optimization`, including the simple optimizer's
 
 ### Class: `SaturationAllocation`
 
-Dataclass returned by `allocate_saturation_budget`. **Attributes:**
-`allocation` (`T_t*` per unit), `budget_mode`, `budget_k` (`K`; `NaN` under
-`roi_target`), `budget_k_prime` (`K'`, the budget handed to the solver: `K`
-or `K_+`), `k_out` (`sum_t T_t*`), `unspent_budget` (`K - K_out`),
-`marginal_roi_at_optimum` (`mu*`; `0` when every unit sits at its cap, `NaN`
-under `roi_target`), `t_bar`, `t_roi_cap` (`T_t^r` of `threshold_roi_type`;
+Dataclass returned by `allocate_saturation_budget` and
+`allocate_sales_coupled_budget`. **Attributes:**
+`allocation` (`T_t*` per unit, in units of the treatment), `budget_mode`,
+`budget_k` (`K`; `NaN` under `roi_target`), `budget_k_prime` (`K'`, the budget
+handed to the solver: `K` or `K_+`), `allocated_cost` (the money the
+allocation costs, `sum_t C_t(T_t*)`), `unspent_budget` (`K` minus
+`allocated_cost`),
+`marginal_roi_at_optimum` (the smallest marginal ROI among the funded units
+of the allocation, i.e. the return of the last unit of cost on the unit where
+that return is lowest; `NaN` under `roi_target` and when no unit is funded),
+`t_bar`, `t_roi_cap` (`T_t^r` of `threshold_roi_type`;
 `inf` where the threshold does not bind), `t_bar_eff` (`min(T_bar_t,
 T_t^r)`), `negative_roi` (`Z_0`), `capped_by_roi`, `capped_by_support` (units
-with `T_t* = T_bar_t`), `threshold_roi_type` (`'average'` or `'marginal'`);
+with `T_t* = T_bar_t`), `threshold_roi_type` (`'average'` or `'marginal'`),
+`cost` (`C_t(T_t*)` per unit; `None` when the treatment is the money, in which
+case it equals `allocation`);
 **properties** `n_units`, `n_units_excluded_negative_roi`,
 `n_units_capped_by_roi`, `n_units_at_support_cap` (the counts written to
 `optimization_metrics.csv`).
 
 ### Function: `allocate_saturation_budget`
 
-#### `allocate_saturation_budget(family, alpha, theta, t_actual, t_bar, threshold_roi=1.0, t_ref=None, budget_mode='fixed', budget_increment=0.0, budget_reallocate=True, threshold_roi_type='average') -> SaturationAllocation`
+#### `allocate_saturation_budget(family, alpha, theta, t_actual, t_bar, threshold_roi=1.0, t_ref=None, budget_mode='fixed', budget_increment=0.0, budget_reallocate=True, threshold_roi_type='average', unit_cost=None, treatment_type='spend') -> SaturationAllocation`
 
-The array-level solver behind `optimize_saturation` (see the
-problem definition above). `t_ref` is `T_ref` in raw units (a scalar or one
+The array-level solver behind `optimize_saturation` for the cost functions
+`'treatment'` and `'fixed_unit_cost'` (see the problem definition above).
+`t_ref` is `T_ref` in raw units (a scalar or one
 value per unit), or `None` for the raw `f`; `threshold_roi_type` picks the ROI
 cap (`'average'`: `saturation.roi_cap`, `'marginal'`:
-`saturation.marginal_roi_cap`). Returns a `SaturationAllocation`
+`saturation.marginal_roi_cap`); `threshold_roi` is one number or one value
+per unit (a threshold of `0` does not bind its unit). With `unit_cost`
+(`c_t > 0` per unit; `None` = the treatment is the money) the ROI of a unit is
+`theta_t fbar(T) / (c_t T)`, its marginal ROI `theta_t fbar'(T) / c_t`, and
+the budget counts money (`K = (1 + budget_increment) sum_t c_t T_t^actual`,
+`sum_t c_t T_t* <= K`); the allocation stays in units of the treatment.
+`treatment_type` names the gross margin that a threshold stands for
+(`margin_from_threshold`), which `fixed` needs under `'marginal'` when the
+thresholds differ by unit (the marginal ROI of unit `t` is then
+`r_t + nu / m_t`; see `optimize_saturation`).
+Returns a `SaturationAllocation`
 with `allocation`
-(`T_t*`), `budget_mode`, `budget_k` (`K`), `budget_k_prime` (`K'`), `k_out`
-(`sum_t T_t*`), `unspent_budget` (`K - K_out`), `marginal_roi_at_optimum`
-(`mu*`; `0` when the caps absorb the budget), `t_bar`, `t_roi_cap`,
+(`T_t*`), `budget_mode`, `budget_k` (`K`), `budget_k_prime` (`K'`),
+`allocated_cost` (the money spent), `unspent_budget` (`K` minus
+`allocated_cost`), `marginal_roi_at_optimum`
+(the smallest marginal ROI among the funded units), `t_bar`, `t_roi_cap`,
 `t_bar_eff`, `negative_roi` (`Z_0`), `capped_by_roi`, `capped_by_support`,
-`threshold_roi_type`,
+`threshold_roi_type`, `cost`,
 and the counts `n_units`, `n_units_excluded_negative_roi`,
 `n_units_capped_by_roi`, `n_units_at_support_cap`; `budget_k`,
 `budget_k_prime`, `unspent_budget` and `marginal_roi_at_optimum` are `NaN`
 under `roi_target`. Raises `ValueError` for an unknown `budget_mode` or
-`threshold_roi_type`, a negative threshold, or `roi_target` with
-`threshold_roi = 0`.
+`threshold_roi_type`, a negative threshold, `roi_target` with a threshold of
+`0`, a `unit_cost` that is not finite and positive, or `fixed` under
+`'marginal'` with thresholds that differ by unit and include `0`.
 
+### Function: `allocate_sales_coupled_budget`
+
+#### `allocate_sales_coupled_budget(family, alpha, theta, t_bar, base_sales, scale, cost_actual, t_ref, threshold_roi=1.0, budget_mode='fixed', budget_increment=0.0, budget_reallocate=True, threshold_roi_type='average', treatment_type='percentage') -> SaturationAllocation`
+
+The array-level solver for the cost function `'sales_coupled'`: the same
+notation, budget modes and threshold types as `allocate_saturation_budget`,
+with `C_t(T) = (S_t(0) + theta_t fbar(T)) d / (1 - d)`, `d = T / scale_t`, in
+the place of `T`. `base_sales` is `S_t(0) >= 0`, `scale` is `scale_t > 0`
+(`1` for a rate, the benchmark price for a price gap), `cost_actual` the
+actual cost of every unit (the budget is built from it), `t_ref` is
+required, and `treatment_type` (`'price'` or `'percentage'`) is as in
+`allocate_saturation_budget`. With `S_t(0) >= 0` and `theta_t > 0` both the ROI
+`theta_t fbar(T) / C_t(T)` and the marginal ROI `theta_t fbar'(T) / C_t'(T)`
+fall as `T` grows, so the incremental outcome is concave in the cost and the
+KKT point is the global maximizer. `C_t` has no closed-form inverse: the caps
+`T_t^r` and, under `fixed`, the allocation `T_t*` (the largest `T` up to
+the cap of the unit with a marginal ROI at or above the level that the KKT
+condition names: one common `mu` under `'average'`, `r_t + nu / m_t` under
+`'marginal'`) are found by bisection on `T` over `[0, cap_t]` (vectorized
+over the units), and the multiplier (`mu` or `nu`) by bisection on
+`sum_t C_t(T_t*) = K'`. Every search stops by the rule shared with
+`allocate_saturation_budget` (`saturation.BISECTION_TOL`,
+`saturation.BUDGET_TOL`, `saturation.MAX_BISECTION_STEPS`). The support cap
+is kept below `MAX_DISCOUNT_SHARE * scale_t`. Returns a `SaturationAllocation`
+whose `allocation` is in units of the treatment and whose `cost` and budget
+fields are in money. Raises `ValueError` for an unknown `budget_mode` or
+`threshold_roi_type`, a negative threshold, `roi_target` with a threshold of
+`0`, a `scale` or `t_ref` that is not finite and positive, or `fixed` under
+`'marginal'` with thresholds that differ by unit and include `0`.

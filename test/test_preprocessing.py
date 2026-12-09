@@ -119,6 +119,37 @@ class FeaturesTest(unittest.TestCase):
           unit_col=["geo", "item"],
       )
 
+  def test_create_amount_from_pct(self):
+    """The amount given away is ``sales * d / (1 - d)``."""
+    df = pd.DataFrame({
+        "sales": [80.0, 200.0, 50.0],
+        "discount": [0.2, 0.0, 0.5],
+    })
+    out = features.create_amount_from_pct(
+        df, "sales", "discount", "discount_amount"
+    )
+    # Sales of 80 after a 20% discount were 100 before it: 20 was given away.
+    np.testing.assert_allclose(out["discount_amount"], [20.0, 0.0, 50.0])
+    # The input frame is not modified.
+    self.assertNotIn("discount_amount", df.columns)
+    for missing in ({"sales_col": "x"}, {"d_col": "x"}):
+      with self.subTest(missing=missing):
+        kwargs = {"sales_col": "sales", "d_col": "discount", **missing}
+        with self.assertRaisesRegex(ValueError, "not found"):
+          features.create_amount_from_pct(df, output_col="amount", **kwargs)
+
+  def test_create_amount_from_pct_needs_a_rate_below_one(self):
+    """At 100% the sales after the discount are 0: there is no amount."""
+    for bad in (1.0, 1.5):
+      with self.subTest(rate=bad):
+        df = pd.DataFrame({"sales": [80.0, 200.0], "discount": [0.2, bad]})
+        with self.assertRaisesRegex(ValueError, "must be below 1"):
+          features.create_amount_from_pct(df, "sales", "discount", "amount")
+    # A rate just below 1 is used as it is (it is not cut to 0.999).
+    df = pd.DataFrame({"sales": [1.0], "discount": [0.9995]})
+    out = features.create_amount_from_pct(df, "sales", "discount", "amount")
+    self.assertAlmostEqual(out["amount"].iloc[0], 0.9995 / 0.0005)
+
 
 @pytest.mark.parametrize("freq", ["W-MON", "W-FRI", "W-SAT", "W-SUN"])
 def test_create_lagged_features_weekly(freq):

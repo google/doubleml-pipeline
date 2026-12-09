@@ -161,29 +161,145 @@ Two modes are available:
 | `True` | `True` *(derived when no family is set)* | Not required | Linear (simple) optimization, unchanged from previous releases. |
 | `True` | `False` *(derived when a family is set)* | **Required** | Saturation-aware optimization (see [saturation.md](saturation.md#saturation-aware-optimization)). |
 | `True` | `False` *(passed explicitly)* | Missing | **`ValueError` at construction.** Detailed optimization is only defined under a saturation model. |
-| `True` | `True` *(forced for non-`spend` treatment types)* | Optional | Simple optimization. The saturation-aware optimizer is only implemented for `treatment_types = "spend"`. |
 
-> [!IMPORTANT]
-> Saturation-aware optimization requires `treatment_types = "spend"`. For
-> `"percentage"`, `"impressions"` and `"price"` the orchestrator **forces
-> `simple_optimization = True`** at construction (with a warning when the
-> derived or explicit value was `False`), because the saturation allocator
-> budgets the treatment column directly and that is only money when the
-> treatment *is* spend. Phases 0–3 still use saturation for these
-> treatments; only the Phase 4 optimizer is the simple one. The value in
-> force is reported in `metadata.json["simple_optimization"]` (the user's
-> selection in `simple_optimization_requested`, the derived value in
-> `simple_optimization_derived` and the forcing in
-> `simple_optimization_forced`) and in the header of the HTML report
-> (`Simple Optimization: user selection: … | final decision: …`, where the
-> final decision says whether the simple optimizer ran — also `True` through
-> the Phase 4 linear fallback, which is then named).
+Both modes serve every treatment type. The value of `simple_optimization` in
+force is reported in `metadata.json["simple_optimization"]` (the user's
+selection in `simple_optimization_requested`, the derived value in
+`simple_optimization_derived`) and in the header of the HTML report
+(`Simple Optimization: user selection: … | final decision: …`, where the
+final decision says whether the simple optimizer ran — also `True` through
+the Phase 4 linear fallback, which is then named).
 
 > [!NOTE]
 > `simple_optimization` defaults to `None`, meaning "derive it from whether
 > `saturation_config['saturation']['family']` is set". An explicit
-> `True`/`False` always wins for `spend` treatments, which is the only way
-> to reach the third row.
+> `True`/`False` always wins, which is the only way to reach the third row.
+
+### Optimizing a non-spend treatment
+
+The saturation-aware optimizer counts **money**: the budget is a sum of costs
+and the ROI is the incremental outcome per unit of cost. For a `spend`
+treatment the treatment is the money. For the other types the pipeline first
+turns the treatment `T` of a row into its cost `C(T)` with a **cost
+function**, which it selects itself — there is no setting for it:
+
+| `treatment_types` | Cost column (`treatment_spend_cols`) | Cost function | Meaning |
+| :--- | :--- | :--- | :--- |
+| `"impressions"` | required | `fixed_unit_cost` | `C(T) = c × T`, with `c` the unit cost that the row actually had (cost ÷ impressions). |
+| `"price"` | omitted (the pipeline builds the price investment from `sales_col`) | `sales_coupled` | The discount on **all** sales of the row: `C(T) = sales under T × d / (1 − d)`, `d = gap ÷ benchmark price`. The cost follows the sales that the discount itself moves. |
+| `"price"` | given | `fixed_unit_cost` | As for impressions. |
+| `"percentage"` | required; equals `sales × d / (1 − d)` on **every** row | `sales_coupled` | As for a price, with `d` the rate. |
+| `"percentage"` | required; anything else (a coupon that part of the sales redeems, a rebate, a rounded amount) | `fixed_unit_cost` | As for impressions. |
+
+A `percentage` treatment is a rate `d` with `0 ≤ d < 1` (`0.15` for 15%); a
+rate of 1 (100%) or more is an error, because the sales after such a discount
+are 0 and its cost is undefined. It always needs its cost column: a rate alone
+does not say whether it is a discount on all sales or a coupon. The pipeline
+checks the column against `sales_col × d / (1 − d)` on every row (relative
+tolerance `1e-6`; this is what `create_amount_from_pct` computes) and uses
+`sales_coupled` only when every row matches — it never raises for a
+mismatch. `sales_coupled` also needs `y_col == sales_col`, and a lagged
+treatment keeps `fixed_unit_cost`. The function in force, the reason, and the
+number of rows checked and matching are printed at the start of Phase 4 and
+written to `metadata.json["phase4_optimization"]` and
+`optimization_metrics.csv`.
+
+A lagged treatment is recognized **by its name only**: `<column>_l<n>`, the
+name that `create_lagged_features` gives (`discount_l1` is `discount` one
+period earlier). A lag under another name (`prev_discount`) is read as a
+treatment of the current period: if its cost column equals
+`sales_col × d / (1 − d)` on every row, it gets `sales_coupled`, although
+that cost was paid on the sales of an earlier period. Therefore:
+
+*   build lags with `create_lagged_features`, so that they carry the name
+    `<column>_l<n>`;
+*   build the cost column of a lagged treatment as the lag of the cost column,
+    with the same call —
+    `create_lagged_features(df, ["discount", "discount_amount"], 1, ...)`
+    gives `discount_l1` and `discount_amount_l1` — and pass it as
+    `treatment_spend_cols={"discount_l1": "discount_amount_l1"}`.
+
+Three rules follow from "the data must give the cost":
+
+*   A row **without treatment stays without**: the optimizer never starts a
+    discount or a delivery on a row that had none, because nothing in the
+    data says what it would cost. (A `spend` row without spend can still
+    receive some.) The same holds for a row with a treatment but no cost.
+    `optimization_metrics.csv` counts both (`n_rows_fixed_zero_treatment`,
+    `n_rows_fixed_no_cost`).
+*   The **defaults follow the type**: `budget_mode = "roi_target"` and
+    `threshold_roi_type = "marginal"` for `price` / `percentage` — a discount
+    has no budget that moves between rows and is judged by the return of its
+    last unit — and `"fixed"` / `"average"` for `spend` / `impressions`. A
+    value you set always wins.
+*   The report tab `roi_output_007_optimization (<treatment>)` shows the same
+    charts as the `spend` tab. The spend charts show the cost; the treatment
+    chart (`*_original_vs_optimal_treatment.png`) shows the treatment in its
+    own unit — the sum per date for impressions, the mean per date weighted
+    by the actual sales for a rate or a price gap, because those do not add
+    up.
+
+### Gross margin (`opt_gross_margin`)
+
+Instead of the ROI threshold `opt_threshold_roi` you can give the gross margin
+`m`: one number greater than 0 and less than 1 (`0.4` for 40%), or the name of
+a column with one such number per row. Any other value is an error, whatever
+the other settings. The pipeline derives the threshold:
+
+| `treatment_types` | Threshold | Incremental gross profit |
+| :--- | :--- | :--- |
+| `"spend"`, `"impressions"` | `r = 1 / m` | `m × incremental sales − cost` |
+| `"price"`, `"percentage"` | `r = (1 − m) / m` | `m × incremental sales − (1 − m) × cost` |
+
+The outcome is taken to be net sales (after discounts). A discount is not
+paid on top of the sales — the net sales already exclude it — so it costs
+only the margin that the forgone amount would have carried, which is why the
+two formulas differ.
+
+A threshold and a gross margin are the same number in two forms (`m = 1 / r`
+and `m = 1 / (1 + r)` invert the table), and each can be one number for all
+rows or one column:
+
+| You give | Example | Threshold of a row |
+| :--- | :--- | :--- |
+| `opt_threshold_roi`, a number that is 0 or more | `2.5` | that number |
+| `opt_threshold_roi`, a column name | `"roi_floor"` | the value of the column on the row (greater than 0 on every row) |
+| `opt_gross_margin`, a number | `0.4` | the formula of the table above |
+| `opt_gross_margin`, a column name | `"margin"` | the formula with the value of the column on the row |
+
+*   Give either `opt_gross_margin` or `opt_threshold_roi`; both raise a
+    `ValueError`, and with neither the threshold is `1.0`.
+*   With several treatments every treatment gets the threshold of its own
+    type: `opt_gross_margin = 0.4` gives `2.5` for a `spend` treatment and
+    `1.5` for a `percentage` treatment. `metadata.json` lists them in
+    `opt_threshold_roi_by_treatment`; `opt_threshold_roi` holds the number
+    only when it is the same for all treatments (otherwise `null`).
+*   With a margin, `threshold_roi_type` defaults to `"marginal"`: the
+    threshold is the break-even point of the last unit of cost, so the
+    optimizer maximizes the incremental gross profit (within the budget under
+    `"fixed"`). If you set `"average"` yourself it wins; the threshold then
+    only guarantees that every row at least breaks even.
+*   A **column** (of thresholds or of margins) gives every row its own
+    threshold, under both values of `budget_mode` and with both optimizers.
+    Every row needs a value: a missing, non-numeric or out-of-range value is
+    an error at the start of the run. A threshold column and the margin
+    column with the corresponding values give the same allocation.
+*   Under `budget_mode = "fixed"` with `threshold_roi_type = "marginal"`, a
+    column makes the budget go where it earns the most gross profit: a row
+    with a higher margin gets more. Example: two rows of a `spend` treatment
+    with the same response curve and an actual cost of 100 each (the budget
+    is 200), with margins of 50% and 25% (thresholds 2 and 4). `"average"`
+    gives each row 100, for an incremental gross profit of 550; `"marginal"`
+    gives them 134.7 and 65.3, for 575. See [what each setting
+    maximizes](saturation.md#saturation-aware-optimization).
+*   With a margin both optimizers report the incremental gross profit before
+    and after the optimization: columns in `optimization_metrics.csv` and
+    `consolidated_1a_full_df.csv`, rows in the yearly matrix, and the chart
+    `*_timeseries_incremental_gross_profit_before_after.png` (red before, blue
+    after, like the incremental effect). Without a margin (also with a
+    threshold column) there is no gross-profit output; the report shows, for
+    reference, the gross margin at which your threshold would be the
+    break-even point.
 
 ## Cluster DML keys (chosen automatically, every run)
 

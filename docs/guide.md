@@ -118,7 +118,7 @@ Requirements that are checked (or silently matter):
 *   No missing values in `Y`, `T` and `X`: the learners do not impute. The
     example notebooks check `isna()` and negative spend before running.
 *   Treatments and outcomes are **continuous** columns. A `percentage`
-    treatment must lie in `[0, 1]`.
+    treatment is a rate with `0 ≤ rate < 1` (`0.15` for 15%).
 *   `population_col` is the population of the geo, not a sales figure, and it
     must **not** be listed among the columns it normalizes (the scaler warns).
 
@@ -144,6 +144,16 @@ df = create_lagged_features(
 )
 ```
 
+The pipeline recognizes a lag **by this name only** (`<col>_l<n>`): the
+carry-over warning below, the type a lagged treatment needs in
+`treatment_types` and the cost function of the optimizer all read the name.
+Build lags with `create_lagged_features` rather than by hand; a lag under
+another name (`prev_flyer_spend`) is treated as a column of the current
+period. A lagged `percentage`, `impressions` or `price` treatment needs its
+own cost column: build it as the lag of the cost column with the same call
+(`columns=["discount_rate", "discount_cost"]` gives `discount_rate_l1` and
+`discount_cost_l1`) and name it in `treatment_spend_cols`.
+
 Two ways to use the lagged columns:
 
 *   **As additional treatments** — `d_cols=["flyer_spend", "flyer_spend_l1",
@@ -153,13 +163,15 @@ Two ways to use the lagged columns:
     of the same spend are natural confounders of each one. In the Phase 4
     totals a lagged treatment contributes its incremental KPI but not its
     spend (so the money is not counted twice).
-*   **As confounders** of a non-lagged treatment — last week's spend drives
-    both this week's spend and this week's sales.
+*   **As confounders** of a non-lagged treatment — last week's spend still
+    moves this week's sales (carry-over) and is usually correlated with this
+    week's spend, so leaving it out would credit its effect to this week's
+    spend.
 
 > [!NOTE]
 > With the saturation-aware optimizer (Chapter 9) a lag of a treatment among
-> that treatment's confounders triggers a warning at the start of Phase 4: the
-> allocator assumes no carry-over.
+> that treatment's confounders triggers a warning at the start of the run, for
+> every treatment type: the allocator assumes no carry-over.
 
 --------------------------------------------------------------------------------
 
@@ -643,7 +655,9 @@ Construction validates the combination of options (an optimizer that cannot
 run, a sensitivity scope without its column, a negative ROI threshold, …) and
 raises immediately; `run_full_pipeline` then checks the data before Phase 1
 starts — every named column exists in `df`, the index is unique, the
-treatment types are valid and a `percentage` treatment lies in `[0, 1]`.
+treatment types are valid, a `percentage` treatment is a rate with
+`0 ≤ rate < 1` and a gross margin column holds values greater than 0 and less
+than 1.
 
 ### What the log tells you
 
@@ -654,8 +668,8 @@ treatment types are valid and a `percentage` treatment lies in `[0, 1]`.
     dimension and inference is observation-level — reconsider Chapter 1.
 *   The parallel plan of each section (`workers = W, threads/worker = h`).
 *   Warnings worth reading: a treatment named like a rate but typed `spend`,
-    `simple_optimization` forced to `True`, ROI output skipped for a treatment
-    without a spend mapping. The [FAQ](faq.md#warnings) explains each.
+    ROI output skipped for a treatment without a spend mapping. The
+    [FAQ](faq.md#warnings) explains each.
 
 ### How long it takes
 
@@ -862,7 +876,7 @@ that the estimate does not cover those weeks.
 | `optimize` | run the Phase 4 budget optimization | `False` | single treatment only |
 | `simple_optimization` | `True`: cut spend where ROI is below the threshold; `False`: saturation-aware reallocation | `None` (derived: `False` when a saturation family is set) | see the table below |
 | `opt_periods` | `(start, end)` window to optimize | `None` (whole range) | a planning horizon |
-| `opt_threshold_roi` | minimum acceptable ROI `r` | `1.0` (default) | `0.0` for "cut only loss-making spend" |
+| `opt_threshold_roi` | minimum acceptable ROI `r`: a number, or a column with one value per row | `1.0` (default) | `0.0` for "cut only loss-making spend" |
 | `opt_other_cost_variables` | other spend columns that receive the freed budget | `["tv_spend", "digital_spend"]` | — |
 | `opt_geos`, `opt_items` | restrict the allocation units of the saturation-aware optimizer | `None` (all) | a regional plan |
 
@@ -879,9 +893,10 @@ already money-on-money; for the other types it is not:
 | `"price"` | incremental sales per currency unit of the **gap** `benchmark price − price` (the pipeline builds the gap from the `benchmark` of `treatment_types`, e.g. `{"type": "price", "benchmark": "q_95"}`; the group maximum by default) | amount-based ROI = incremental sales ÷ price investment (`quantity × gap`, built automatically from `sales_col` when no cost column is given) | generated |
 
 Non-spend treatments without the two mappings run, but skip the ROI output
-and the optimization with a warning. A `percentage` treatment must hold values
-in `[0, 1]`; `create_amount_from_pct` builds a cost column from a rate when
-you do not have one. A `price` treatment is estimated as the gap from a
+and the optimization with a warning. A `percentage` treatment holds rates
+with `0 ≤ rate < 1`; `create_amount_from_pct` builds a cost column from a rate
+when you do not have one (`sales × rate / (1 − rate)`; it raises for a rate
+of 1 or more). A `price` treatment is estimated as the gap from a
 benchmark price and gets its investment column built for it; see
 [Price treatments](advanced.md#price-treatments-benchmark-gap-and-price-investment).
 Details:
@@ -892,9 +907,8 @@ Details:
 | `optimize` | `simple_optimization` | Saturation family | Behaviour |
 | :--- | :--- | :--- | :--- |
 | `True` | `True` | any | **Simple**: inside `opt_periods`, every row whose ROI is below `opt_threshold_roi` has its spend cut; the freed budget is reported as an increase of `opt_other_cost_variables`. |
-| `True` | `False` *(derived when a family is set)* | required | **Saturation-aware**: reallocates the budget across rows along the fitted curves so that marginal ROIs equalize, subject to `ROI ≥ r` per unit (`marginal ROI ≥ r` with `optimization.threshold_roi_type = "marginal"`; [details](saturation.md#saturation-aware-optimization)). |
+| `True` | `False` *(derived when a family is set)* | required | **Saturation-aware**: reallocates the budget across rows along the fitted curves so that marginal ROIs equalize, subject to `ROI ≥ r` per unit (`marginal ROI ≥ r` with `optimization.threshold_roi_type = "marginal"`; [details](saturation.md#saturation-aware-optimization)). Every treatment type: for a non-`spend` treatment the budget and the ROI count its cost ([details](advanced.md#optimizing-a-non-spend-treatment)). |
 | `True` | `False` (explicit) | none | `ValueError` at construction — a linear model has no interior optimum. |
-| `True` | any | any, non-`spend` treatment | forced to the simple optimizer with a warning. |
 
 Optimization is available for a **single treatment**; with several
 treatments it is skipped with a warning (the ROI tables are still produced).
@@ -916,9 +930,11 @@ before/after matrix shown in the HTML tab.
 > [!TIP]
 > **Rule of thumb.** Declare the treatment type honestly, keep
 > `opt_threshold_roi` at the hurdle rate your finance team uses (the default
-> `1.0` means "every unit of spend must at least pay for itself"), and read
-> the optimizer's output as a reallocation *proposal* bounded by the data
-> range it was fitted on.
+> `1.0` means "every unit of spend must at least pay for itself") — or give
+> your gross margin as `opt_gross_margin` and let the pipeline derive the
+> break-even threshold ([details](advanced.md#gross-margin-opt_gross_margin))
+> — and read the optimizer's output as a reallocation *proposal* bounded by
+> the data range it was fitted on.
 
 --------------------------------------------------------------------------------
 

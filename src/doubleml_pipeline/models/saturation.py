@@ -185,6 +185,24 @@ GRID_VARIABLE = {
 # Numerical guard used when alpha or the treatment approaches a boundary.
 _EPS = 1e-12
 
+# The stopping rules of every search of the Phase 4 allocators (this module
+# and `optimization`), defined once so that the cost functions cannot differ.
+#   BISECTION_TOL        a bisection on the treatment of a unit stops when its
+#                        interval is narrower than this share of its upper end
+#                        (of 1 when the upper end is below 1): about 40
+#                        halvings.
+#   BUDGET_TOL           the search for the multiplier `mu` stops when the
+#                        money spent is within this share of the budget.
+#   MAX_BISECTION_STEPS  upper bound of every such loop.  A double has 53
+#                        significant bits, so no bisection gains anything
+#                        after 53 halvings.  The same bound limits the
+#                        doubling / halving that brackets `mu`, which
+#                        therefore covers marginal ROIs from 2 ** -60 to
+#                        2 ** 60 (about 1e-18 to 1e18).
+BISECTION_TOL = 1e-12
+BUDGET_TOL = 1e-10
+MAX_BISECTION_STEPS = 60
+
 
 def validate_family(family: Optional[str]) -> Optional[str]:
   """Normalizes and validates the saturation family name.
@@ -1500,8 +1518,8 @@ def roi_cap(
     threshold_roi: float,
     t_ref: Optional[Union[float, np.ndarray]] = None,
     t_upper: Optional[Union[float, np.ndarray]] = None,
-    tol: float = 1e-12,
-    max_iter: int = 200,
+    tol: float = BISECTION_TOL,
+    max_iter: int = MAX_BISECTION_STEPS,
 ) -> np.ndarray:
   """The ROI cap ``T_t^r`` of the saturation-aware optimizer.
 
@@ -1526,8 +1544,10 @@ def roi_cap(
       When ``ROI_t(t_upper) >= r`` the cap does not bind below ``t_upper``
       and ``+inf`` is returned for that unit instead of the exact root (the
       effective cap ``min(T_bar_t, T_t^r)`` is unaffected).
-    tol: Relative tolerance of the bisection on ``T``.
-    max_iter: Maximum number of bisection steps.
+    tol: Relative tolerance of the bisection on ``T`` (default:
+      ``BISECTION_TOL``, the rule shared by every Phase 4 search).
+    max_iter: Maximum number of bisection steps (default:
+      ``MAX_BISECTION_STEPS``).
 
   Returns:
     ``T_t^r`` per unit (``+inf`` where the threshold never binds).
@@ -1762,13 +1782,39 @@ class BudgetSolution:
   """Outcome of :func:`solve_budget_allocation`."""
 
   allocation: np.ndarray
-  # mu*: the common marginal ROI at the optimum (0 when every unit sits at
+  # The multiplier of the budget at the optimum: mu*, the common marginal ROI
+  # (nu* with `roi_weight`); 0 when the budget does not bind (every unit at
   # its cap, i.e. g(0) = sum_t cap_t <= K').
   mu: float
   budget: float
   spent: float
   all_at_cap: bool
   n_iter: int
+
+
+def positive_unit_cost(
+    unit_cost: Union[float, np.ndarray], shape: Tuple[int, ...]
+) -> np.ndarray:
+  """Returns ``unit_cost`` as one value per unit; rejects impossible values.
+
+  The unit cost ``c_t`` is the money one unit of the treatment of unit ``t``
+  costs.  Every solver divides by it, so a value that is not finite or not
+  positive has no meaning: it is an error of the caller, not a unit to skip.
+
+  Args:
+    unit_cost: ``c_t`` (a scalar, or one value per unit).
+    shape: The shape of the per-unit arrays.
+
+  Returns:
+    ``c_t`` broadcast to ``shape`` (read-only).
+
+  Raises:
+    ValueError: If a value is not finite or is ``<= 0``.
+  """
+  cost = np.broadcast_to(np.asarray(unit_cost, dtype=float), shape)
+  if np.any(~np.isfinite(cost)) or np.any(cost <= 0.0):
+    raise ValueError("unit_cost must be finite and > 0 for every unit.")
+  return cost
 
 
 def solve_budget_allocation(
@@ -1778,8 +1824,11 @@ def solve_budget_allocation(
     budget: float,
     caps: Union[float, np.ndarray],
     t_ref: Optional[Union[float, np.ndarray]] = None,
-    tol: float = 1e-10,
-    max_iter: int = 400,
+    tol: float = BUDGET_TOL,
+    max_iter: int = MAX_BISECTION_STEPS,
+    unit_cost: Optional[Union[float, np.ndarray]] = None,
+    roi_offset: Optional[Union[float, np.ndarray]] = None,
+    roi_weight: Optional[Union[float, np.ndarray]] = None,
 ) -> BudgetSolution:
   """Solves the saturation-aware budget problem in ONE KKT pass.
 
@@ -1792,58 +1841,122 @@ def solve_budget_allocation(
   ``g(mu*) = K'`` is found by bisection (geometric bracket, then bisection in
   log ``mu``).  No greedy iteration.
 
+  With ``unit_cost`` (``c_t > 0``, the money one unit of the treatment of
+  unit ``t`` costs) the budget counts money instead of treatment:
+  ``sum_t c_t T_t <= K'``.  The KKT condition becomes ``theta_t fbar'(T_t) =
+  mu c_t``, i.e. ``T_t*(mu)`` is :func:`kkt_allocation` with ``theta_t /
+  c_t``, and ``g(mu) = sum_t c_t T_t*(mu)``.  ``mu*`` is then the common
+  marginal ROI per unit of money.
+
+  With ``roi_offset`` (``o_t > 0``) and ``roi_weight`` (``w_t > 0``) the units
+  do not share one marginal ROI: at the optimum the marginal ROI of unit ``t``
+  is ``o_t + nu w_t``, with one multiplier ``nu >= 0`` for all units.  This is
+  the KKT condition of ``max sum_t (theta_t fbar(T_t) - o_t c_t T_t) / w_t``
+  within the budget.  With the break-even ROI ``r_t`` of a unit and its gross
+  margin ``m_t``, ``o_t = r_t`` and ``w_t = 1 / m_t`` maximize the incremental
+  gross profit.  ``nu* = 0`` when the budget does not bind (every unit then
+  sits at the marginal ROI ``o_t`` or at its cap); the returned ``mu`` is
+  ``nu*``.
+
   Args:
     family: One of ``SUPPORTED_FAMILIES``.
     alpha: The saturation parameter (scalar, or one value per unit).
     theta: ``theta_hat_t`` per unit.
-    budget: ``K'`` (``K`` or ``K_+`` depending on ``budget_reallocate``).
-    caps: Per-unit caps (``T_bar_t^eff`` or ``T_bar_t``; scalar allowed).
+    budget: ``K'`` (``K`` or ``K_+`` depending on ``budget_reallocate``), in
+      units of the treatment, or of money when ``unit_cost`` is given.
+    caps: Per-unit caps (``T_bar_t^eff`` or ``T_bar_t``; scalar allowed), in
+      units of the treatment.
     t_ref: ``T_ref`` (scalar or per unit), or ``None`` for the raw ``f``.
-    tol: Relative tolerance on ``|g(mu) - K'|``.
-    max_iter: Maximum number of bisection steps.
+    tol: Relative tolerance on ``|g(mu) - K'|`` (default: ``BUDGET_TOL``).
+    max_iter: Maximum number of steps of each loop of the search for ``mu``
+      (default: ``MAX_BISECTION_STEPS``).
+    unit_cost: ``c_t > 0`` per unit (scalar allowed), or ``None`` when the
+      treatment is the money (``c_t = 1``).
+    roi_offset: ``o_t > 0`` per unit (scalar allowed), or ``None`` for one
+      common marginal ROI.  Given together with ``roi_weight``.
+    roi_weight: ``w_t > 0`` per unit (scalar allowed), or ``None``.
 
   Returns:
-    The :class:`BudgetSolution`.
+    The :class:`BudgetSolution`; its ``allocation`` is in units of the
+    treatment and its ``spent`` in the units of ``budget``.
+
+  Raises:
+    ValueError: If a ``unit_cost``, ``roi_offset`` or ``roi_weight`` is not
+      finite or is ``<= 0``, or if only one of ``roi_offset`` and
+      ``roi_weight`` is given.
   """
   theta = np.asarray(theta, dtype=float)
   budget = float(budget)
   caps_b = np.broadcast_to(np.asarray(caps, dtype=float), theta.shape)
   caps_b = np.where(np.isfinite(caps_b), np.maximum(caps_b, 0.0), np.inf)
+  if unit_cost is None:
+    cost_b = np.ones_like(theta)
+    theta_per_cost = theta
+  else:
+    cost_b = positive_unit_cost(unit_cost, theta.shape)
+    theta_per_cost = theta / cost_b
+  if (roi_offset is None) != (roi_weight is None):
+    raise ValueError("roi_offset and roi_weight must be given together.")
+  offset_b = weight_b = None
+  if roi_weight is not None:
+    offset_b = np.broadcast_to(np.asarray(roi_offset, dtype=float), theta.shape)
+    weight_b = np.broadcast_to(np.asarray(roi_weight, dtype=float), theta.shape)
+    for name, values in (("roi_offset", offset_b), ("roi_weight", weight_b)):
+      if np.any(~np.isfinite(values)) or np.any(values <= 0.0):
+        raise ValueError(f"{name} must be finite and > 0 for every unit.")
   positive = theta > 0
   zeros = np.zeros_like(theta)
   if budget <= 0.0 or not np.any(positive):
     return BudgetSolution(zeros, float("nan") if budget <= 0 else 0.0,
                           budget, 0.0, False, 0)
-  total_caps = float(np.sum(caps_b[positive]))
-  if total_caps <= budget:
-    alloc = kkt_allocation(family, alpha, theta, 0.0, caps_b, t_ref)
-    return BudgetSolution(alloc, 0.0, budget, float(alloc.sum()), True, 0)
+
+  def _allocation(mu: float) -> np.ndarray:
+    """``T_t*`` at the multiplier ``mu`` (``nu`` with ``roi_weight``)."""
+    if weight_b is None:
+      return kkt_allocation(family, alpha, theta_per_cost, mu, caps_b, t_ref)
+    # (fbar')^-1 depends on theta_t and on the marginal ROI of the unit
+    # through their ratio only: a marginal ROI per unit is a rescaled theta.
+    return kkt_allocation(
+        family, alpha, theta_per_cost / (offset_b + mu * weight_b), 1.0,
+        caps_b, t_ref,
+    )
 
   def _g(mu: float) -> float:
-    return float(np.sum(kkt_allocation(family, alpha, theta, mu, caps_b,
-                                       t_ref)))
+    return float(np.sum(cost_b * _allocation(mu)))
+
+  # The budget does not bind at the multiplier 0: every unit at its cap or,
+  # with roi_weight, at the marginal ROI o_t.
+  if weight_b is None:
+    unbound = float(np.sum((cost_b * caps_b)[positive])) <= budget
+  else:
+    unbound = _g(0.0) <= budget
+  if unbound:
+    alloc = _allocation(0.0)
+    at_cap = bool(np.all(alloc[positive] >= caps_b[positive]))
+    return BudgetSolution(alloc, 0.0, budget, float(np.sum(cost_b * alloc)),
+                          at_cap, 0)
 
   # Geometric bracket [mu_lo, mu_hi] with g(mu_lo) >= K' >= g(mu_hi).
   mu_hi = 1.0
   n_iter = 0
-  for _ in range(200):
+  for _ in range(int(max_iter)):
     n_iter += 1
     if _g(mu_hi) <= budget:
       break
     mu_hi *= 2.0
   mu_lo = mu_hi
-  for _ in range(200):
+  for _ in range(int(max_iter)):
     n_iter += 1
     if _g(mu_lo) >= budget:
       break
     mu_lo /= 2.0
   mu_star = mu_hi
-  alloc = kkt_allocation(family, alpha, theta, mu_star, caps_b, t_ref)
+  alloc = _allocation(mu_star)
   for _ in range(int(max_iter)):
     n_iter += 1
     mu_mid = math.sqrt(mu_lo * mu_hi)
-    alloc_mid = kkt_allocation(family, alpha, theta, mu_mid, caps_b, t_ref)
-    total = float(np.sum(alloc_mid))
+    alloc_mid = _allocation(mu_mid)
+    total = float(np.sum(cost_b * alloc_mid))
     mu_star, alloc = mu_mid, alloc_mid
     if abs(total - budget) <= tol * max(budget, 1.0):
       break
@@ -1853,8 +1966,8 @@ def solve_budget_allocation(
       mu_hi = mu_mid
     if mu_hi / mu_lo - 1.0 <= 1e-15:
       break
-  return BudgetSolution(alloc, float(mu_star), budget, float(alloc.sum()),
-                        False, n_iter)
+  return BudgetSolution(alloc, float(mu_star), budget,
+                        float(np.sum(cost_b * alloc)), False, n_iter)
 
 
 def optimal_allocation(
@@ -1864,7 +1977,7 @@ def optimal_allocation(
     budget: float,
     t_max: Union[float, np.ndarray],
     tol: float = 1e-9,
-    max_iter: int = 200,
+    max_iter: int = MAX_BISECTION_STEPS,
     t_ref: Optional[Union[float, np.ndarray]] = None,
 ) -> np.ndarray:
   """Allocation of :func:`solve_budget_allocation`.
@@ -1888,7 +2001,8 @@ def optimal_allocation(
     budget: The budget upper bound ``K``.
     t_max: The cap ``T_bar`` (scalar, or one value per unit).
     tol: Relative tolerance on the budget constraint.
-    max_iter: Maximum number of bisection iterations.
+    max_iter: Maximum number of steps of each loop of the search for ``mu``
+      (default: ``MAX_BISECTION_STEPS``).
     t_ref: ``T_ref`` on the scale of ``t_max`` (scalar or per-row), or
       ``None`` for the raw ``f``.
 
@@ -1901,7 +2015,7 @@ def optimal_allocation(
     return np.zeros_like(theta)
   return solve_budget_allocation(
       family, alpha, theta, float(budget), caps, t_ref=t_ref, tol=tol,
-      max_iter=max(int(max_iter), 400),
+      max_iter=int(max_iter),
   ).allocation
 
 

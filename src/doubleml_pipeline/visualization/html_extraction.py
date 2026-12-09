@@ -12,9 +12,24 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Module for extracting outputs and generating an HTML report."""
+"""Module for extracting outputs and generating an HTML report.
+
+Every string of the report that comes from the data or the configuration
+(column names, geo / item values, treatment names, texts read from the output
+files) is converted for the place it is written to, by one of three helpers:
+
+* ``_esc``: text and attribute values of the HTML;
+* ``_js_arg``: an argument of an inline event handler (``onclick="f(...)"``);
+* ``_json_for_script``: the constants of the ``<script>`` block.
+
+Plain-text helpers (``_price_type_suffix`` and the like) return unconverted
+text; the conversion happens once, where the text is put into the HTML.  In
+the browser, the ``escHtml`` function of the script does the same for every
+string that is concatenated into ``innerHTML``.
+"""
 
 import base64
+import html as html_lib
 import json
 import os
 import re
@@ -24,6 +39,76 @@ from doubleml_pipeline.utils import io as pipeline_io
 import pandas as pd
 
 from ..utils import io
+
+
+def _esc(value: Any) -> str:
+  """``value`` as HTML text or as an attribute value (quotes included).
+
+  A column named ``a<b & "c"`` is written as ``a&lt;b &amp; &quot;c&quot;``
+  and displayed as it was named.
+
+  Args:
+    value: Any value; it is converted with ``str``.
+
+  Returns:
+    The text with ``&``, ``<``, ``>``, ``"`` and ``'`` replaced by their
+    character references.
+  """
+  return html_lib.escape(str(value), quote=True)
+
+
+def _js_arg(value: Any) -> str:
+  """``value`` as a string argument of an inline event handler.
+
+  ``onclick="openTab(event, {_js_arg(name)})"``: the name becomes a JavaScript
+  string literal (``json.dumps``) that is then written as an attribute value
+  (``_esc``), so quotes and backslashes in a name neither end the string nor
+  the attribute.
+
+  Args:
+    value: Any value; it is converted with ``str``.
+
+  Returns:
+    The quoted JavaScript string, ready for a double- or single-quoted
+    attribute.
+  """
+  return _esc(json.dumps(str(value)))
+
+
+def _json_for_script(value: Any) -> str:
+  r"""``value`` as JSON that is safe inside a ``<script>`` block.
+
+  ``<``, ``>`` and ``&`` are written as ``\u003c``, ``\u003e`` and
+  ``\u0026``, so a value such as ``</script>`` cannot end the block;
+  JavaScript reads them back as the original characters.  ``json.dumps``
+  already writes every non-ASCII character as such an escape.
+
+  Args:
+    value: A JSON-serializable value.
+
+  Returns:
+    The JSON text.
+  """
+  return (
+      json.dumps(value)
+      .replace("<", "\\u003c")
+      .replace(">", "\\u003e")
+      .replace("&", "\\u0026")
+  )
+
+
+# The tabs of a non-spend treatment: (number, name) of
+# ``roi_output_<number>_<name> (<treatment>)``; the tab element is
+# ``tab_<treatment>_roi_output_<number>``.
+_ROI_OUTPUT_TABS = (
+    ("001", "time_series_charts"),
+    ("002", "result_in_sale_periods"),
+    ("003", "roi_by_month"),
+    ("004", "roi_by_geo"),
+    ("005", "roi_by_item"),
+    ("006", "updated_prior"),
+    ("007", "optimization"),
+)
 
 
 def _sanitize_for_filename(value: str) -> str:
@@ -213,24 +298,22 @@ def _simple_optimization_text(
       selected linear for tv_spend)
 
   The final decision is ``True`` for every treatment when
-  ``simple_optimization`` was in force (selected, derived from the saturation
-  family, or forced for a non-spend treatment); otherwise it is ``True`` for
-  the treatments whose Phase 4 fell back to the simple optimizer
-  (``phase4_fallback_to_linear``) and ``False`` for the others, listed per
-  treatment when they disagree.
+  ``simple_optimization`` was in force (selected, or derived from the
+  saturation family); otherwise it is ``True`` for the treatments whose Phase
+  4 fell back to the simple optimizer (``phase4_fallback_to_linear``) and
+  ``False`` for the others, listed per treatment when they disagree.
 
   Args:
     metadata: The run's ``metadata.json``: ``simple_optimization`` (value in
       force), ``treatment_cols``, and -- newer runs --
       ``simple_optimization_requested`` (the constructor argument, ``None`` =
-      not set), ``simple_optimization_derived`` (the default derived from the
-      saturation family) and ``simple_optimization_forced`` (forced to True
-      for a non-spend treatment).
+      not set) and ``simple_optimization_derived`` (the default derived from
+      the saturation family).
     phase4_optimization: ``metadata["phase4_optimization"]``; a treatment
       with ``phase4_fallback_to_linear`` took the simple optimizer.
 
   Returns:
-    The row text (``n/a`` when the value in force is unknown).
+    The row text, unconverted (``n/a`` when the value in force is unknown).
   """
   in_force = metadata.get("simple_optimization")
   if in_force is None:
@@ -270,15 +353,10 @@ def _simple_optimization_text(
     final_txt = str(in_force or bool(fallback))
   else:
     final_txt = ", ".join(f"{t}: {v}" for t, v in decisions.items())
-  reasons = []
-  if in_force and metadata.get("simple_optimization_forced"):
-    reasons.append("forced: non-spend treatment")
   if fallback and not in_force:
-    reasons.append(
-        f"linear fallback: Phase 0 selected linear for {', '.join(fallback)}"
+    final_txt += (
+        f" (linear fallback: Phase 0 selected linear for {', '.join(fallback)})"
     )
-  if reasons:
-    final_txt += f" ({'; '.join(reasons)})"
   return f"user selection: {user_txt} | final decision: {final_txt}"
 
 
@@ -352,7 +430,8 @@ def _phase0_tab_html(
     if summary.get("divisor_description"):
       fields.append(("Meaning of T/c", summary.get("divisor_description")))
     rows = " <br>".join(
-        f"<strong>{label}:</strong> {value}" for label, value in fields
+        f"<strong>{_esc(label)}:</strong> {_esc(value)}"
+        for label, value in fields
     )
     # The alpha profile chart is written next to the per-treatment folder
     # (directly in step0_saturation/ with several treatments), so look in
@@ -377,7 +456,7 @@ def _phase0_tab_html(
         for p in image_paths
     )
     blocks.append(
-        f"<h4>{treatment}</h4><div class=\"row-mid\">{rows}</div>{images}"
+        f"<h4>{_esc(treatment)}</h4><div class=\"row-mid\">{rows}</div>{images}"
     )
   return (
       '\n    <div id="tab_000_saturation" class="tab-content">\n'
@@ -472,7 +551,7 @@ def generate_html_report(output_dir: str) -> str | None:
       )
     cluster_keys_html = (
         "<strong>Cluster DML Keys (auto-selected; date/geo/item cols above"
-        f" stay the visualization dimensions):</strong> {used_txt} <br>\n"
+        f" stay the visualization dimensions):</strong> {_esc(used_txt)} <br>\n"
         "            "
     )
 
@@ -653,14 +732,15 @@ def generate_html_report(output_dir: str) -> str | None:
 
   prior_table = csv_to_html_table(prior_parameters_csv_path)
 
-  gt_metrics_json_str = "{}"
+  gt_metrics_payload = {}
   if gt_metrics_dict_extracted:
-    gt_metrics_json_str = json.dumps(gt_metrics_dict_extracted)
+    gt_metrics_payload = gt_metrics_dict_extracted
   elif ground_truth_existence and ground_truth_metrics:
     if "SMAPE" in ground_truth_metrics or "MAE" in ground_truth_metrics:
-      gt_metrics_json_str = json.dumps({"total": ground_truth_metrics})
+      gt_metrics_payload = {"total": ground_truth_metrics}
     else:
-      gt_metrics_json_str = json.dumps(ground_truth_metrics)
+      gt_metrics_payload = ground_truth_metrics
+  gt_metrics_json_str = _json_for_script(gt_metrics_payload)
 
   has_spend = any(t == "spend" for t in treatment_types.values())
   has_other_treatment = any(
@@ -668,44 +748,46 @@ def generate_html_report(output_dir: str) -> str | None:
       for t in treatment_types.values()
   )
 
-  dim_opts = "<option value='total'>Total</option>"
+  def option(value, label=None):
+    """One ``<option>`` of a selector (the label defaults to the value)."""
+    label = value if label is None else label
+    return f"<option value='{_esc(value)}'>{_esc(label)}</option>"
+
+  total_option = option("total", "Total")
+  dim_opts = total_option
   for g in geos:
-    dim_opts += f"<option value='geo:{g}'>geo:{g}</option>"
+    dim_opts += option(f"geo:{g}")
   for i in items:
-    dim_opts += f"<option value='item:{i}'>item:{i}</option>"
+    dim_opts += option(f"item:{i}")
 
   sens_dim_opts = ""
   if "total" in sensitivity_scope:
-    sens_dim_opts += "<option value='total'>Total</option>"
+    sens_dim_opts += total_option
   if "geo" in sensitivity_scope:
     for g in geos:
-      sens_dim_opts += f"<option value='geo:{g}'>geo:{g}</option>"
+      sens_dim_opts += option(f"geo:{g}")
   if "item" in sensitivity_scope:
     for i in items:
-      sens_dim_opts += f"<option value='item:{i}'>item:{i}</option>"
+      sens_dim_opts += option(f"item:{i}")
 
-  geo_opts = "".join([f"<option value='{g}'>{g}</option>" for g in geos])
+  geo_opts = "".join(option(g) for g in geos)
   if geos:
-    geo_opts = "<option value='total'>Total</option>" + geo_opts
+    geo_opts = total_option + geo_opts
 
-  item_opts = "".join([f"<option value='{i}'>{i}</option>" for i in items])
+  item_opts = "".join(option(i) for i in items)
   if items:
-    item_opts = "<option value='total'>Total</option>" + item_opts
+    item_opts = total_option + item_opts
 
-  month_opts_1_12 = "<option value='total'>Total</option>"
+  month_opts_1_12 = total_option
   for i in range(1, 13):
-    month_opts_1_12 += f"<option value='month:{i}'>month:{i}</option>"
+    month_opts_1_12 += option(f"month:{i}")
 
-  treatment_opts = "".join(
-      f"<option value='{t}'>{t}</option>" for t in treatment_cols
-  )
+  treatment_opts = "".join(option(t) for t in treatment_cols)
   if len(treatment_cols) == 1:
     display_str = treatment_cols[0]
   else:
     display_str = f"[{', '.join(treatment_cols)}]"
-  treatment_opts_005 = (
-      f'<option value="{treatment_cols}">{display_str}</option>'
-  )
+  treatment_opts_005 = option(treatment_cols, display_str)
 
   geo_index_map = {g: f"{(i+1):03d}" for i, g in enumerate(geos)}
   item_index_map = {item: f"{(i+1):03d}" for i, item in enumerate(items)}
@@ -718,9 +800,9 @@ def generate_html_report(output_dir: str) -> str | None:
       for k, v in treatment_types.items()
   )
   treatment_vars_html = (
-      f"<strong>Treatment Variable(s):</strong> {treatment_str} <br>\n"
+      f"<strong>Treatment Variable(s):</strong> {_esc(treatment_str)} <br>\n"
       "            <strong>Treatment Types:</strong> "
-      f"{treatment_types_str}"
+      f"{_esc(treatment_types_str)}"
   )
   if has_other_treatment and treatment_spend_cols:
     spend_cols_list = [
@@ -730,7 +812,7 @@ def generate_html_report(output_dir: str) -> str | None:
     spend_cols_str = ", ".join(spend_cols_list)
     treatment_vars_html += (
         " <br>\n            <strong>Treatment Spend Col(s):</strong> "
-        f"{spend_cols_str}"
+        f"{_esc(spend_cols_str)}"
     )
 
   if is_all_other_treatment:
@@ -809,6 +891,17 @@ def generate_html_report(output_dir: str) -> str | None:
           for out_key, col_name in extra_specs:
             if col_name in df.columns and pd.notnull(row.get(col_name)):
               metrics[key][out_key] = float(row[col_name])
+          # The incremental gross profit, written when a gross margin was
+          # given (both optimizers).
+          for out_key, col_name in [
+              ("profit", f"incremental_gross_profit_{treatment_name}"),
+              (
+                  "opt_profit",
+                  f"optimized_incremental_gross_profit_{treatment_name}",
+              ),
+          ]:
+            if col_name in df.columns and pd.notnull(row.get(col_name)):
+              metrics[key][out_key] = float(row[col_name])
         # Keys whose values are free-form text; every other key is numeric.
         string_keys = frozenset({
             "sat_family",
@@ -816,6 +909,13 @@ def generate_html_report(output_dir: str) -> str | None:
             "threshold_roi_type",
             "reallocate_within",
             "assumptions",
+            "treatment_type",
+            "cost_function",
+            "cost_column",
+            "threshold_source",
+            "threshold_column",
+            "threshold_formula",
+            "gross_margin_column",
         })
         for out_key, col_name in [
             ("sat_family", "saturation_family"),
@@ -824,8 +924,8 @@ def generate_html_report(output_dir: str) -> str | None:
             # Optimization statistics shown in the descriptive block.
             ("budget_mode", "budget_mode"),
             ("threshold_roi_type", "threshold_roi_type"),
-            ("budget_K", "K"),
-            ("budget_K_out", "K_out"),
+            ("budget", "budget"),
+            ("allocated_cost", "allocated_cost"),
             ("unspent_budget", "unspent_budget"),
             ("marginal_roi_at_optimum", "marginal_roi_at_optimum"),
             ("n_units_excluded_negative_roi", "n_units_excluded_negative_roi"),
@@ -835,6 +935,28 @@ def generate_html_report(output_dir: str) -> str | None:
             ("cap_quantile", "cap_quantile"),
             ("assumptions", "assumptions"),
             ("n_units_at_support_cap", "n_units_at_support_cap"),
+            # The threshold in force, where it comes from and the gross
+            # margin (both optimizers).
+            ("threshold", "threshold_roi"),
+            ("threshold_min", "threshold_roi_min"),
+            ("threshold_max", "threshold_roi_max"),
+            ("threshold_source", "threshold_roi_source"),
+            ("threshold_column", "threshold_roi_column"),
+            ("threshold_formula", "threshold_roi_formula"),
+            ("gross_margin", "gross_margin"),
+            ("gross_margin_min", "gross_margin_min"),
+            ("gross_margin_max", "gross_margin_max"),
+            ("gross_margin_column", "gross_margin_column"),
+            ("implied_gross_margin", "implied_gross_margin"),
+            # The cost function of the saturation-aware optimizer and the
+            # rows that keep their actual treatment.
+            ("treatment_type", "treatment_type"),
+            ("cost_function", "cost_function"),
+            ("cost_column", "cost_column"),
+            ("n_rows_cost_formula_checked", "n_rows_cost_formula_checked"),
+            ("n_rows_cost_formula_match", "n_rows_cost_formula_match"),
+            ("n_rows_fixed_zero_treatment", "n_rows_fixed_zero_treatment"),
+            ("n_rows_fixed_no_cost", "n_rows_fixed_no_cost"),
         ]:
           if col_name in df.columns and pd.notnull(row.get(col_name)):
             value = row[col_name]
@@ -867,7 +989,7 @@ def generate_html_report(output_dir: str) -> str | None:
 
   trt_opt_metrics["main"] = extract_opt_metrics(optimization_metrics_csv_path)
 
-  opt_metrics_json = json.dumps(trt_opt_metrics)
+  opt_metrics_json = _json_for_script(trt_opt_metrics)
 
   def extract_yearly_summary(csv_path):
     """Reads ``optimization_yearly_summary.csv`` into the matrix payload.
@@ -905,12 +1027,25 @@ def generate_html_report(output_dir: str) -> str | None:
         continue
       entry = payload.setdefault(key, {"years": [], "before": [], "after": []})
       entry["years"].append(str(row["year"]))
+      # The treatment rows (non-spend treatments) and the gross profit rows
+      # (a gross margin was given) exist only when their columns are filled.
+      aggregation = row.get("treatment_aggregation")
+      if isinstance(aggregation, str) and aggregation:
+        entry["treatment_aggregation"] = aggregation
       for side in ("before", "after"):
-        entry[side].append({
+        cell = {
             "spend": float(row.get(f"spend_{side}", 0.0) or 0.0),
             "kpi": float(row.get(f"incremental_kpi_{side}", 0.0) or 0.0),
             "roi": float(row.get(f"roi_{side}", 0.0) or 0.0),
-        })
+        }
+        for out_key, col_name in (
+            ("treatment", f"treatment_{side}"),
+            ("profit", f"incremental_gross_profit_{side}"),
+        ):
+          value = row.get(col_name)
+          if value is not None and pd.notnull(value):
+            cell[out_key] = float(value)
+        entry[side].append(cell)
     return payload
 
   yearly_summary = {}
@@ -935,18 +1070,22 @@ def generate_html_report(output_dir: str) -> str | None:
           "optimization_yearly_summary.csv",
       )
   )
-  yearly_summary_json = json.dumps(yearly_summary)
+  yearly_summary_json = _json_for_script(yearly_summary)
   # Which treatments were fitted with D = fbar(T;
   # alpha_hat) (selected_family != None) -- the sensitivity tab states that
   # their bounds are conditional on alpha_hat.  Empty on the family=None path.
-  sens_selected_family_json = json.dumps(
+  sens_selected_family_json = _json_for_script(
       metadata.get("saturation_selected_family") or {}
   )
+
+  def joined(values):
+    """The values of a header row as converted text, comma-separated."""
+    return _esc(", ".join(map(str, values)))
 
   # The four CATE settings share one row of the header; each setting lists
   # one value per treatment, like the rows around it.
   cate_settings_html = ", ".join(
-      f"<strong>{label}:</strong> {', '.join(map(str, values))}"
+      f"<strong>{label}:</strong> {joined(values)}"
       for label, values in (
           ("CATE Structure", cate_structure),
           ("CATE DF", cate_df),
@@ -991,9 +1130,8 @@ def generate_html_report(output_dir: str) -> str | None:
 
   # `Simple Optimization`: the user's selection (`simple_optimization`
   # argument; not set = derived from the saturation family) and the final
-  # decision -- whether the simple optimizer ran: the value in force (forced
-  # to True for non-spend treatments) or, when that is False, the Phase 4
-  # linear fallback per treatment.
+  # decision -- whether the simple optimizer ran: the value in force or, when
+  # that is False, the Phase 4 linear fallback per treatment.
   simple_optimization_str = _simple_optimization_text(
       metadata, phase4_optimization
   )
@@ -1015,7 +1153,7 @@ def generate_html_report(output_dir: str) -> str | None:
           t_name if ttype in ["percentage", "impressions", "price"] else "main"
       )
       phase4_fallback[key] = info
-  phase4_fallback_json = json.dumps(phase4_fallback)
+  phase4_fallback_json = _json_for_script(phase4_fallback)
 
   html = f"""<!DOCTYPE html>
 <html>
@@ -1083,20 +1221,20 @@ def generate_html_report(output_dir: str) -> str | None:
         </div>
         <div class="row-mid">
             {treatment_vars_html} <br>
-            <strong>Outcome Variable:</strong> {outcome_col} <br>
-            <strong>Data Period:</strong> {date_col_min} to {date_col_max} <br>
-            <strong>Date Col:</strong> {date_col_str} | <strong>Population Col:</strong> {population_col_str} <br>
-            <strong>Geo Col:</strong> {geo_col_str} | <strong>Item Col:</strong> {item_col_str} <br>
-            {cluster_keys_html}<strong>X Cols List:</strong> {', '.join(str(x) for x in x_cols_list)}
+            <strong>Outcome Variable:</strong> {_esc(outcome_col)} <br>
+            <strong>Data Period:</strong> {_esc(date_col_min)} to {_esc(date_col_max)} <br>
+            <strong>Date Col:</strong> {_esc(date_col_str)} | <strong>Population Col:</strong> {_esc(population_col_str)} <br>
+            <strong>Geo Col:</strong> {_esc(geo_col_str)} | <strong>Item Col:</strong> {_esc(item_col_str)} <br>
+            {cluster_keys_html}<strong>X Cols List:</strong> {joined(x_cols_list)}
         </div>
         <div class="row-mid">
-            <strong>Model Group(s):</strong> {', '.join(map(str, model_groups))} <br>
+            <strong>Model Group(s):</strong> {joined(model_groups)} <br>
             <strong>Model Naming Convention Note:</strong> [Y-model]_[T-model]_[number_of_folds]_[number_of_repetitions]_[time_budget]_[number_of_covariates_for_cate]. <br>
-            <strong>Covariates for CATE:</strong> {', '.join(map(str, covariates_for_cate))} <br>
+            <strong>Covariates for CATE:</strong> {joined(covariates_for_cate)} <br>
             {cate_settings_html} <br>
-            <strong>Selected family:</strong> {selected_family_str} <br>
-            <strong>Decision:</strong> {decision_str} <br>
-            <strong>Simple Optimization:</strong> {simple_optimization_str}
+            <strong>Selected family:</strong> {_esc(selected_family_str)} <br>
+            <strong>Decision:</strong> {_esc(decision_str)} <br>
+            <strong>Simple Optimization:</strong> {_esc(simple_optimization_str)}
         </div>
     </div>
 
@@ -1114,15 +1252,12 @@ def generate_html_report(output_dir: str) -> str | None:
   if has_other_treatment:
     for t, ttype in treatment_types.items():
       if ttype in ["percentage", "impressions", "price"]:
-        html += f"""
-        <button class="tab-button" onclick="openTab(event, 'tab_{t}_roi_output_001')">roi_output_001_time_series_charts ({t})</button>
-        <button class="tab-button" onclick="openTab(event, 'tab_{t}_roi_output_002')">roi_output_002_result_in_sale_periods ({t})</button>
-        <button class="tab-button" onclick="openTab(event, 'tab_{t}_roi_output_003')">roi_output_003_roi_by_month ({t})</button>
-        <button class="tab-button" onclick="openTab(event, 'tab_{t}_roi_output_004')">roi_output_004_roi_by_geo ({t})</button>
-        <button class="tab-button" onclick="openTab(event, 'tab_{t}_roi_output_005')">roi_output_005_roi_by_item ({t})</button>
-        <button class="tab-button" onclick="openTab(event, 'tab_{t}_roi_output_006')">roi_output_006_updated_prior ({t})</button>
-        <button class="tab-button" onclick="openTab(event, 'tab_{t}_roi_output_007')">roi_output_007_optimization ({t})</button>
-"""
+        html += "\n" + "".join(
+            '        <button class="tab-button" onclick="openTab(event,'
+            f" {_js_arg(f'tab_{t}_roi_output_{number}')})\">"
+            f"roi_output_{number}_{name} ({_esc(t)})</button>\n"
+            for number, name in _ROI_OUTPUT_TABS
+        )
 
   html += "    </div>\n\n"
 
@@ -1286,9 +1421,10 @@ def generate_html_report(output_dir: str) -> str | None:
       # selector, descriptive metrics, the spend_vs_est chart (simple
       # optimizer), the original-vs-optimal treatment chart (saturation
       # optimizer only), the <outcome> chart (both optimizers: observed vs
-      # projected outcome), the three before / after charts (spend,
-      # incremental effect, ROI) and the yearly matrix.  Every image is hidden
-      # when its file does not exist.
+      # projected outcome), the before / after charts (spend, incremental
+      # effect, ROI and -- when a gross margin was given -- incremental gross
+      # profit) and the yearly matrix.  Every image is hidden when its file
+      # does not exist.
       html += f"""
         <select id="sel_007_dim" onchange="updateImgOpt007_main()">
             {dim_opts}
@@ -1303,14 +1439,20 @@ def generate_html_report(output_dir: str) -> str | None:
         <img id="img_007_before_after" class="chart-img" src="" onclick="expandImage(this.src)" onerror="this.style.display='none'">
         <img id="img_007_incremental_before_after" class="chart-img" src="" onclick="expandImage(this.src)" onerror="this.style.display='none'">
         <img id="img_007_roi_before_after" class="chart-img" src="" onclick="expandImage(this.src)" onerror="this.style.display='none'">
+        <img id="img_007_profit_before_after" class="chart-img" src="" onclick="expandImage(this.src)" onerror="this.style.display='none'">
         <div id="yearly_matrix_007_main"></div>
 """
     html += "    </div>\n"
 
   if has_other_treatment:
+    peak_txt = _esc(peak_month)
     for t, ttype in treatment_types.items():
       if ttype in ["percentage", "impressions", "price"]:
         bpath = f"step4_consolidated_results/roi_output/{t}"
+        # The treatment name as HTML text / attribute value (ids, titles) and
+        # as the argument of the inline handlers.
+        t_txt = _esc(t)
+        t_js = _js_arg(t)
 
         trt_prior_table = csv_to_html_table(
             os.path.join(
@@ -1324,93 +1466,100 @@ def generate_html_report(output_dir: str) -> str | None:
         )
 
         html += f"""
-    <div id="tab_{t}_roi_output_001" class="tab-content">
-        <h3>ROI Output 001: Time Series Charts ({t})</h3>
-        <select id="sel_{t}_001_chart" onchange="updateImgOpt001('{t}')">
+    <div id="tab_{t_txt}_roi_output_001" class="tab-content">
+        <h3>ROI Output 001: Time Series Charts ({t_txt})</h3>
+        <select id="sel_{t_txt}_001_chart" onchange="updateImgOpt001({t_js})">
             <option value="spend_vs_est">spend_vs_est</option>
             <option value="sales_and_spend">sales_and_spend</option>
         </select>
-        <select id="sel_{t}_001_dim" onchange="updateImgOpt001('{t}')">
+        <select id="sel_{t_txt}_001_dim" onchange="updateImgOpt001({t_js})">
             {dim_opts}
         </select>
         <br>
-        <div id="metrics_{t}_001"></div>
-        <img id="img_{t}_001" class="chart-img" src="" onclick="expandImage(this.src)" onerror="this.style.display='none'">
+        <div id="metrics_{t_txt}_001"></div>
+        <img id="img_{t_txt}_001" class="chart-img" src="" onclick="expandImage(this.src)" onerror="this.style.display='none'">
     </div>
 """
         html += f"""
-    <div id="tab_{t}_roi_output_002" class="tab-content">
-        <h3>ROI Output 002: Result in Sale Periods ({t})</h3>
-        <p>peak_month = {peak_month} in CausalWorkflowOrchestrator()</p>
-        <select id="sel_{t}_002_dim" onchange="updateImgOpt002('{t}')">
+    <div id="tab_{t_txt}_roi_output_002" class="tab-content">
+        <h3>ROI Output 002: Result in Sale Periods ({t_txt})</h3>
+        <p>peak_month = {peak_txt} in CausalWorkflowOrchestrator()</p>
+        <select id="sel_{t_txt}_002_dim" onchange="updateImgOpt002({t_js})">
             {dim_opts}
         </select>
         <br>
-        <img id="img_{t}_002" class="chart-img" src="" onclick="expandImage(this.src)" onerror="this.style.display='none'">
+        <img id="img_{t_txt}_002" class="chart-img" src="" onclick="expandImage(this.src)" onerror="this.style.display='none'">
     </div>
 """
         html += f"""
-    <div id="tab_{t}_roi_output_003" class="tab-content">
-        <h3>ROI Output 003: ROI by Month ({t})</h3>
-        <p>peak_month = {peak_month} in CausalWorkflowOrchestrator()</p>
-        <select id="sel_{t}_003_dim" onchange="updateImgOpt003('{t}')">
+    <div id="tab_{t_txt}_roi_output_003" class="tab-content">
+        <h3>ROI Output 003: ROI by Month ({t_txt})</h3>
+        <p>peak_month = {peak_txt} in CausalWorkflowOrchestrator()</p>
+        <select id="sel_{t_txt}_003_dim" onchange="updateImgOpt003({t_js})">
             {dim_opts}
         </select>
         <br>
-        <div id="metrics_{t}_003"></div>
-        <img id="img_{t}_003" class="chart-img" src="" onclick="expandImage(this.src)" onerror="this.style.display='none'">
+        <div id="metrics_{t_txt}_003"></div>
+        <img id="img_{t_txt}_003" class="chart-img" src="" onclick="expandImage(this.src)" onerror="this.style.display='none'">
     </div>
 """
         if geo_col:
           html += f"""
-    <div id="tab_{t}_roi_output_004" class="tab-content">
-        <h3>ROI Output 004: ROI by Geo ({t})</h3>
-        <select id="sel_{t}_004_month" onchange="updateImgOpt004('{t}')">
+    <div id="tab_{t_txt}_roi_output_004" class="tab-content">
+        <h3>ROI Output 004: ROI by Geo ({t_txt})</h3>
+        <select id="sel_{t_txt}_004_month" onchange="updateImgOpt004({t_js})">
             {month_opts_1_12}
         </select>
         <br>
-        <img id="img_{t}_004" class="chart-img" src="" onclick="expandImage(this.src)" onerror="this.style.display='none'">
+        <img id="img_{t_txt}_004" class="chart-img" src="" onclick="expandImage(this.src)" onerror="this.style.display='none'">
     </div>
 """
         if item_col:
           html += f"""
-    <div id="tab_{t}_roi_output_005" class="tab-content">
-        <h3>ROI Output 005: ROI by Item ({t})</h3>
-        <select id="sel_{t}_005_month" onchange="updateImgOpt005('{t}')">
+    <div id="tab_{t_txt}_roi_output_005" class="tab-content">
+        <h3>ROI Output 005: ROI by Item ({t_txt})</h3>
+        <select id="sel_{t_txt}_005_month" onchange="updateImgOpt005({t_js})">
             {month_opts_1_12}
         </select>
         <br>
-        <img id="img_{t}_005" class="chart-img" src="" onclick="expandImage(this.src)" onerror="this.style.display='none'">
+        <img id="img_{t_txt}_005" class="chart-img" src="" onclick="expandImage(this.src)" onerror="this.style.display='none'">
     </div>
 """
         html += f"""
-    <div id="tab_{t}_roi_output_006" class="tab-content">
-        <h3>ROI Output 006: Updated Prior ({t})</h3>
+    <div id="tab_{t_txt}_roi_output_006" class="tab-content">
+        <h3>ROI Output 006: Updated Prior ({t_txt})</h3>
         <img class="chart-img" src="{get_b64(f'{bpath}/006_updated_prior/prior_distributions_{t}.png')}" onclick="expandImage(this.src)" onerror="this.style.display='none'">
         {trt_prior_table}
     </div>
 """
         html += f"""
-    <div id="tab_{t}_roi_output_007" class="tab-content">
-        <h3>ROI Output 007: Optimization ({t})</h3>
-        <select id="sel_{t}_007_dim" onchange="updateImgOpt007('{t}')">
+    <div id="tab_{t_txt}_roi_output_007" class="tab-content">
+        <h3>ROI Output 007: Optimization ({t_txt})</h3>
+        <select id="sel_{t_txt}_007_dim" onchange="updateImgOpt007({t_js})">
             {dim_opts}
         </select>
         <br>
-        <div id="opt_metrics_{t}_007"></div>
-        <img id="img_{t}_007" class="chart-img" src="" onclick="expandImage(this.src)" onerror="this.style.display='none'">
-        <img id="img_{t}_007_outcome" class="chart-img" src="" onclick="expandImage(this.src)" onerror="this.style.display='none'">
-        <img id="img_{t}_007_before_after" class="chart-img" src="" onclick="expandImage(this.src)" onerror="this.style.display='none'">
-        <img id="img_{t}_007_incremental_before_after" class="chart-img" src="" onclick="expandImage(this.src)" onerror="this.style.display='none'">
-        <img id="img_{t}_007_roi_before_after" class="chart-img" src="" onclick="expandImage(this.src)" onerror="this.style.display='none'">
-        <div id="yearly_matrix_{t}_007"></div>
+        <div id="opt_metrics_{t_txt}_007"></div>
+        <img id="img_{t_txt}_007" class="chart-img" src="" onclick="expandImage(this.src)" onerror="this.style.display='none'">
+        <img id="img_{t_txt}_007_treatment" class="chart-img" src="" onclick="expandImage(this.src)" onerror="this.style.display='none'">
+        <img id="img_{t_txt}_007_outcome" class="chart-img" src="" onclick="expandImage(this.src)" onerror="this.style.display='none'">
+        <img id="img_{t_txt}_007_before_after" class="chart-img" src="" onclick="expandImage(this.src)" onerror="this.style.display='none'">
+        <img id="img_{t_txt}_007_incremental_before_after" class="chart-img" src="" onclick="expandImage(this.src)" onerror="this.style.display='none'">
+        <img id="img_{t_txt}_007_roi_before_after" class="chart-img" src="" onclick="expandImage(this.src)" onerror="this.style.display='none'">
+        <img id="img_{t_txt}_007_profit_before_after" class="chart-img" src="" onclick="expandImage(this.src)" onerror="this.style.display='none'">
+        <div id="yearly_matrix_{t_txt}_007"></div>
     </div>
 """
 
-  image_dict_json = json.dumps(image_dict)
-  geo_index_json = json.dumps(geo_index_map)
-  item_index_json = json.dumps(item_index_map)
-  summary_metrics_json = json.dumps(summary_metrics_dict)
+  image_dict_json = _json_for_script(image_dict)
+  geo_index_json = _json_for_script(geo_index_map)
+  item_index_json = _json_for_script(item_index_map)
+  summary_metrics_json = _json_for_script(summary_metrics_dict)
+  # Fallback of the threshold text for an optimization_metrics.csv written
+  # before the threshold columns existed.
+  opt_threshold_roi_json = _json_for_script(
+      str(metadata.get("opt_threshold_roi", "None"))
+  )
 
   html += f"""
     <script>
@@ -1419,15 +1568,27 @@ def generate_html_report(output_dir: str) -> str | None:
         const itemIndexMap = {item_index_json};
         const summaryMetrics = {summary_metrics_json};
         const gtMetrics = {gt_metrics_json_str};
-        const metadata_geo_col = "{geo_col}";
-        const metadata_item_col = "{item_col}";
-        const metadata_outcome_col = "{outcome_col}";
+        const metadata_geo_col = {_json_for_script(str(geo_col))};
+        const metadata_item_col = {_json_for_script(str(item_col))};
+        const metadata_outcome_col = {_json_for_script(str(outcome_col))};
         const isAllOtherTreatment = {str(is_all_other_treatment).lower()};
         const optMetricsData = {opt_metrics_json};
-        const optThresholdRoi = "{metadata.get('opt_threshold_roi', 'None')}";
+        const optThresholdRoi = {opt_threshold_roi_json};
         const phase4Fallback = {phase4_fallback_json};
         const yearlySummaryData = {yearly_summary_json};
         const sensSelectedFamily = {sens_selected_family_json};
+
+        // The render functions below build HTML strings for innerHTML.
+        // Rule: a value read from the data is written either through a
+        // number formatter (fmtNum, fmtOpt, fmtPct, fmtInt, ...) or through
+        // escHtml, which replaces the characters that HTML reads as markup.
+        // TODO(security): build the elements with createElement /
+        // textContent instead of innerHTML; kept as strings because the four
+        // render functions assemble long mixed text and markup.
+        function escHtml(value) {{
+            var refs = {{'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}};
+            return String(value).replace(/[&<>"']/g, function(ch) {{ return refs[ch]; }});
+        }}
 
         function renderMetrics(divId, key) {{
             var div = document.getElementById(divId);
@@ -1437,9 +1598,9 @@ def generate_html_report(output_dir: str) -> str | None:
             if (summaryMetrics[key]) {{
                 var m = summaryMetrics[key];
                 if (isAllOtherTreatment) {{
-                    html += "<p><strong>Input (treatment):</strong> " + Number(m.input).toLocaleString('en-US') + " | <strong>Input (treatment spend):</strong> " + Number(m.input_spend).toLocaleString('en-US') + " | <strong>Incremental KPI:</strong> " + Number(m.kpi).toLocaleString('en-US') + " | <strong>ROI (incremental KPI / treatment spend):</strong> " + m.roi + "</p>";
+                    html += "<p><strong>Input (treatment):</strong> " + Number(m.input).toLocaleString('en-US') + " | <strong>Input (treatment spend):</strong> " + Number(m.input_spend).toLocaleString('en-US') + " | <strong>Incremental KPI:</strong> " + Number(m.kpi).toLocaleString('en-US') + " | <strong>ROI (incremental KPI / treatment spend):</strong> " + escHtml(m.roi) + "</p>";
                 }} else {{
-                    html += "<p><strong>Input:</strong> " + Number(m.input).toLocaleString('en-US') + " | <strong>Incremental KPI:</strong> " + Number(m.kpi).toLocaleString('en-US') + " | <strong>ROI:</strong> " + m.roi + "</p>";
+                    html += "<p><strong>Input:</strong> " + Number(m.input).toLocaleString('en-US') + " | <strong>Incremental KPI:</strong> " + Number(m.kpi).toLocaleString('en-US') + " | <strong>ROI:</strong> " + escHtml(m.roi) + "</p>";
                 }}
             }}
 
@@ -1454,7 +1615,7 @@ def generate_html_report(output_dir: str) -> str | None:
                     }} else if (typeof val === 'number') {{
                         val = parseFloat(val.toPrecision(4));
                     }}
-                    html += "<tr><td>" + disp + "</td><td>" + val + "</td></tr>";
+                    html += "<tr><td>" + escHtml(disp) + "</td><td>" + escHtml(val) + "</td></tr>";
                 }}
                 html += "</table>";
             }}
@@ -1467,23 +1628,57 @@ def generate_html_report(output_dir: str) -> str | None:
             var html = '';
             if (optMetricsData[t] && optMetricsData[t][dim]) {{
                 var m = optMetricsData[t][dim];
-                html += "<p><strong>Optimization ROI Threshold:</strong> " + optThresholdRoi + "<br>";
-                html += "<strong>Optimization Period:</strong> " + m.start + " - " + m.end + "<br>";
-                html += "<strong>Total Cost of Treatment in the Period:</strong> " + m.cost + "<br>";
-                html += "<strong>Optimized Total Cost of Treatment in the Period:</strong> " + m.opt_cost + "<br>";
-                html += "<strong>Reduction of Cost of Treatment:</strong> " + m.reduction + "<br>";
-                html += "<strong>Other Cost Variables:</strong> " + m.other_vars + "<br>";
-                html += "<strong>Total Cost of Other Cost Variables:</strong> " + m.other_cost + "<br>";
-                html += "<strong>Increase Percentage of Total Cost of Other Cost Variables:</strong> " + m.increase_pct + "</p>";
+                var fmtNum = function(v) {{
+                    if (v === null || v === undefined) {{ return "n/a"; }}
+                    var text = Number(v).toLocaleString(
+                        'en-US', {{maximumFractionDigits: 4}});
+                    return text === "-0" ? "0" : text;
+                }};
+                var fmtPct = function(v) {{ return (Number(v) * 100).toLocaleString('en-US', {{maximumFractionDigits: 2}}) + "%"; }};
+                // The threshold in force: the value of this dimension, or
+                // its range when a threshold column or a gross margin column
+                // gives one per row.
+                var thresholdText = escHtml(optThresholdRoi);
+                if (m.threshold !== undefined) {{
+                    thresholdText = fmtNum(m.threshold);
+                    if (m.threshold_min !== undefined && m.threshold_max !== undefined && m.threshold_min !== m.threshold_max) {{
+                        thresholdText = "per row, median " + fmtNum(m.threshold) + " (" + fmtNum(m.threshold_min) + " to " + fmtNum(m.threshold_max) + ")";
+                    }}
+                }}
+                if (m.threshold_column !== undefined) {{
+                    thresholdText += ", column " + escHtml(m.threshold_column);
+                }}
+                html += "<p><strong>Optimization ROI Threshold:</strong> " + thresholdText;
+                if (m.threshold_source === "opt_gross_margin" && m.gross_margin !== undefined) {{
+                    // The threshold was derived from the gross margin m.
+                    var marginText = fmtPct(m.gross_margin);
+                    if (m.gross_margin_min !== undefined && m.gross_margin_max !== undefined && m.gross_margin_min !== m.gross_margin_max) {{
+                        marginText = "per row, median " + fmtPct(m.gross_margin) + " (" + fmtPct(m.gross_margin_min) + " to " + fmtPct(m.gross_margin_max) + ")";
+                    }}
+                    if (m.gross_margin_column !== undefined) {{
+                        marginText += ", column " + escHtml(m.gross_margin_column);
+                    }}
+                    html += "<br><strong>Gross margin (opt_gross_margin):</strong> " + marginText + "; threshold r = " + escHtml(m.threshold_formula || "") + " with the gross margin m";
+                }} else if (m.implied_gross_margin !== undefined) {{
+                    html += "<br><strong>Gross margin at which this threshold is the break-even point:</strong> " + fmtPct(m.implied_gross_margin) + " (for reference; no gross margin was given)";
+                }}
+                html += "<br>";
+                html += "<strong>Optimization Period:</strong> " + escHtml(m.start) + " - " + escHtml(m.end) + "<br>";
+                html += "<strong>Total Cost of Treatment in the Period:</strong> " + escHtml(m.cost) + "<br>";
+                html += "<strong>Optimized Total Cost of Treatment in the Period:</strong> " + escHtml(m.opt_cost) + "<br>";
+                html += "<strong>Reduction of Cost of Treatment:</strong> " + escHtml(m.reduction) + "<br>";
+                html += "<strong>Other Cost Variables:</strong> " + escHtml(m.other_vars) + "<br>";
+                html += "<strong>Total Cost of Other Cost Variables:</strong> " + escHtml(m.other_cost) + "<br>";
+                html += "<strong>Increase Percentage of Total Cost of Other Cost Variables:</strong> " + escHtml(m.increase_pct) + "</p>";
                 // Saturation-only rows, rendered only when the
                 // saturation optimizer supplied them.
                 if (m.sat_family !== undefined) {{
-                    html += "<p><strong>Saturation Family:</strong> " + m.sat_family;
+                    html += "<p><strong>Saturation Family:</strong> " + escHtml(m.sat_family);
                     if (m.alpha_hat !== undefined) {{
                         html += "<br><strong>Estimated alpha (alpha_hat):</strong> " + m.alpha_hat.toPrecision(6);
                     }}
                     if (m.budget_increment !== undefined) {{
-                        html += "<br><strong>Budget Increment:</strong> " + m.budget_increment;
+                        html += "<br><strong>Budget Increment:</strong> " + escHtml(m.budget_increment);
                     }}
                     // Budget mode and the optimization statistics.
                     var fmtOpt = function(v) {{
@@ -1494,40 +1689,59 @@ def generate_html_report(output_dir: str) -> str | None:
                         return text === "-0" ? "0" : text;
                     }};
                     if (m.budget_mode !== undefined) {{
-                        html += "<br><strong>Budget mode:</strong> " + m.budget_mode;
+                        html += "<br><strong>Budget mode:</strong> " + escHtml(m.budget_mode);
                     }}
                     if (m.threshold_roi_type !== undefined) {{
-                        html += "<br><strong>ROI threshold type (threshold_roi_type):</strong> " + m.threshold_roi_type + (m.threshold_roi_type === "marginal" ? " (the marginal ROI of every unit is at least the threshold)" : " (the ROI of every unit is at least the threshold)");
+                        html += "<br><strong>ROI threshold type (threshold_roi_type):</strong> " + escHtml(m.threshold_roi_type) + (m.threshold_roi_type === "marginal" ? " (the marginal ROI of every unit is at least the threshold)" : " (the ROI of every unit is at least the threshold)");
                     }}
-                    if (m.budget_K !== undefined) {{
-                        html += "<br><strong>Budget K:</strong> " + fmtOpt(m.budget_K);
+                    // How the treatment becomes money, and the rows that keep
+                    // their actual treatment because the data give no cost.
+                    if (m.cost_function !== undefined) {{
+                        var costText = escHtml(m.cost_function);
+                        if (m.cost_function === "treatment") {{
+                            costText += " (the treatment is the money)";
+                        }} else if (m.cost_function === "fixed_unit_cost") {{
+                            costText += " (cost = unit cost of the row x treatment; unit cost = actual cost / actual treatment)";
+                        }} else if (m.cost_function === "sales_coupled") {{
+                            costText += " (cost = sales x d / (1 - d), d = the share of the price given away; the sales follow the treatment)";
+                        }}
+                        html += "<br><strong>Cost function:</strong> " + costText;
+                        if (m.n_rows_cost_formula_checked !== undefined) {{
+                            html += "<br><strong>Cost column check:</strong> " + escHtml(m.n_rows_cost_formula_match) + " of " + escHtml(m.n_rows_cost_formula_checked) + " rows equal sales x d / (1 - d)" + (m.cost_column !== undefined ? " (column " + escHtml(m.cost_column) + ")" : "");
+                        }}
+                        if (m.cost_function !== "treatment") {{
+                            html += "<br><strong>Rows kept at their actual treatment:</strong> " + escHtml(m.n_rows_fixed_zero_treatment || 0) + " without treatment (0 stays 0), " + escHtml(m.n_rows_fixed_no_cost || 0) + " without a cost";
+                        }}
                     }}
-                    if (m.budget_K_out !== undefined) {{
-                        html += "<br><strong>Allocated total K_out:</strong> " + fmtOpt(m.budget_K_out);
+                    if (m.budget !== undefined) {{
+                        html += "<br><strong>Budget:</strong> " + fmtOpt(m.budget);
+                    }}
+                    if (m.allocated_cost !== undefined) {{
+                        html += "<br><strong>Allocated cost:</strong> " + fmtOpt(m.allocated_cost);
                     }}
                     if (m.unspent_budget !== undefined) {{
                         html += "<br><strong>Unspent budget:</strong> " + fmtOpt(m.unspent_budget);
                     }}
                     if (m.marginal_roi_at_optimum !== undefined) {{
-                        html += "<br><strong>Marginal ROI at the optimum (mu*):</strong> " + fmtOpt(m.marginal_roi_at_optimum);
+                        html += "<br><strong>Marginal ROI at the optimum (the smallest marginal ROI among the funded rows):</strong> " + fmtOpt(m.marginal_roi_at_optimum);
                     }}
                     if (m.n_units_excluded_negative_roi !== undefined) {{
-                        html += "<br><strong>Units excluded (negative ROI):</strong> " + m.n_units_excluded_negative_roi;
+                        html += "<br><strong>Units excluded (negative ROI):</strong> " + escHtml(m.n_units_excluded_negative_roi);
                     }}
                     if (m.n_units_capped_by_roi !== undefined) {{
-                        html += "<br><strong>Units capped by the ROI threshold:</strong> " + m.n_units_capped_by_roi;
+                        html += "<br><strong>Units capped by the ROI threshold:</strong> " + escHtml(m.n_units_capped_by_roi);
                     }}
                     if (m.n_units_at_support_cap !== undefined) {{
-                        html += "<br><strong>Units at their support cap T_bar_t:</strong> " + m.n_units_at_support_cap;
+                        html += "<br><strong>Units at their support cap T_bar_t:</strong> " + escHtml(m.n_units_at_support_cap);
                     }}
                     if (m.cap_quantile !== undefined) {{
                         html += "<br><strong>Support cap quantile (cap_quantile):</strong> " + fmtOpt(m.cap_quantile) + " (1 = cell maximum; T_bar_t = max(Q_q(geo x item cell, T&gt;0), actual))";
                     }}
                     if (m.reallocate_within !== undefined) {{
-                        html += "<br><strong>Reallocation scope (reallocate_within):</strong> " + m.reallocate_within + (m.reallocate_within === "date" ? " (one KKT problem per date; no cross-day movement)" : " (one KKT problem; spend moves across days, geos and items)");
+                        html += "<br><strong>Reallocation scope (reallocate_within):</strong> " + escHtml(m.reallocate_within) + (m.reallocate_within === "date" ? " (one KKT problem per date; no cross-day movement)" : " (one KKT problem; the budget moves across days, geos and items)");
                     }}
                     if (m.assumptions !== undefined) {{
-                        html += "<br><strong>Premise:</strong> " + m.assumptions + " &mdash; the response of a unit (geo x item x date row) depends on that row's spend only; no carryover / adstock is modelled. Interpret the allocation at the geo x item x period level rather than day by day.";
+                        html += "<br><strong>Premise:</strong> " + escHtml(m.assumptions) + " &mdash; the response of a unit (geo x item x date row) depends on that row's treatment only; no carryover / adstock is modelled. Interpret the allocation at the geo x item x period level rather than day by day.";
                     }}
                     html += "</p>";
                 }}
@@ -1550,14 +1764,20 @@ def generate_html_report(output_dir: str) -> str | None:
                     }}
                     html += "</p>";
                 }}
+                // The incremental gross profit (a gross margin was given).
+                if (m.profit !== undefined && m.opt_profit !== undefined) {{
+                    html += "<p><strong>Incremental Gross Profit in the Period:</strong> " + Math.round(m.profit).toLocaleString() + "<br>";
+                    html += "<strong>Optimized Incremental Gross Profit in the Period:</strong> " + Math.round(m.opt_profit).toLocaleString() + "<br>";
+                    html += "<strong>Incremental Gross Profit Uplift:</strong> " + Math.round(m.opt_profit - m.profit).toLocaleString() + "</p>";
+                }}
             }}
             // Phase 0 selected linear -> linear fallback.
             if (phase4Fallback[t]) {{
                 var fb = phase4Fallback[t];
                 var fmt = function(v) {{ return (v === null || v === undefined) ? "n/a" : Number(v).toPrecision(4); }};
-                html += "<p><strong>Saturation Fallback:</strong> " + fb.phase4_fallback_reason;
-                html += "<br><strong>Decision basis:</strong> decision_reason = " + (fb.phase4_fallback_decision_reason || "n/a") + ", d_bar = " + fmt(fb.phase4_fallback_d_bar) + ", se = " + fmt(fb.phase4_fallback_se) + ", k = " + fb.phase4_fallback_linear_test_k;
-                html += "<br><strong>simple_optimization (config, unchanged):</strong> " + fb.simple_optimization_config + "</p>";
+                html += "<p><strong>Saturation Fallback:</strong> " + escHtml(fb.phase4_fallback_reason);
+                html += "<br><strong>Decision basis:</strong> decision_reason = " + escHtml(fb.phase4_fallback_decision_reason || "n/a") + ", d_bar = " + fmt(fb.phase4_fallback_d_bar) + ", se = " + fmt(fb.phase4_fallback_se) + ", k = " + escHtml(fb.phase4_fallback_linear_test_k);
+                html += "<br><strong>simple_optimization (config, unchanged):</strong> " + escHtml(fb.simple_optimization_config) + "</p>";
             }}
             div.innerHTML = html;
         }}
@@ -1576,8 +1796,10 @@ def generate_html_report(output_dir: str) -> str | None:
         }}
 
         // Yearly before / after matrix.  Columns: "Before / After", the
-        // metric (Spend, Incremental KPI, ROI), one column per year and the
-        // Total; every numeric cell holds the number only.  The table spans
+        // metric (Spend, Incremental KPI, ROI; the treatment of a non-spend
+        // treatment first and the incremental gross profit last when the
+        // summary holds them), one column per year and the Total; every
+        // numeric cell holds the number only.  The table spans
         // the tab width (CSS: width 100%, fixed layout) and the font size is
         // chosen so that the widest number fits its column.
         var YEARLY_LABEL_COL_PX = 165;   // "Before optimization" column
@@ -1603,6 +1825,17 @@ def generate_html_report(output_dir: str) -> str | None:
                 ['Incremental KPI', function(m) {{ return fmtInt(m.kpi); }}, ''],
                 ['ROI', function(m) {{ return fmtRoi(m.roi); }}, ' class="roi-row"']
             ];
+            // A non-spend treatment: the treatment itself, in its own unit
+            // (summed, or averaged with the actual sales as weights).
+            if (data.treatment_aggregation && data.before[0].treatment !== undefined) {{
+                var fmtTreatment = function(v) {{ return Number(v).toLocaleString('en-US', {{maximumSignificantDigits: 4}}); }};
+                var treatmentLabel = data.treatment_aggregation === 'sum' ? 'Treatment (sum)' : 'Treatment (mean weighted by sales)';
+                metrics.unshift([treatmentLabel, function(m) {{ return m.treatment === undefined ? '' : fmtTreatment(m.treatment); }}, '']);
+            }}
+            // A gross margin was given: the incremental gross profit.
+            if (data.before[0].profit !== undefined) {{
+                metrics.push(['Incremental gross profit', function(m) {{ return m.profit === undefined ? '' : fmtInt(m.profit); }}, '']);
+            }}
             var nYears = data.years.length;
             var maxLen = 6;  // widest rendered number, in characters
             var html = '<table class="yearly-matrix">';
@@ -1611,7 +1844,7 @@ def generate_html_report(output_dir: str) -> str | None:
             html += '</colgroup>';
             html += '<tr><th></th><th>Metric</th>';
             for (var i = 0; i < nYears; i++) {{
-                html += '<th>' + data.years[i] + '</th>';
+                html += '<th>' + escHtml(data.years[i]) + '</th>';
             }}
             html += '</tr>';
             var groups = [['Before optimization', data.before], ['After optimization', data.after]];
@@ -1770,6 +2003,9 @@ def generate_html_report(output_dir: str) -> str | None:
                 base + prefix + '_timeseries_incremental_effect_before_after.png');
             updateImgByPath('img_007_roi_before_after',
                 base + prefix + '_timeseries_roi_before_after.png');
+            // Only when a gross margin was given.
+            updateImgByPath('img_007_profit_before_after',
+                base + prefix + '_timeseries_incremental_gross_profit_before_after.png');
             renderOptMetrics('opt_metrics_007_main', 'main', dim);
             renderYearlyMatrix('yearly_matrix_007_main', 'main', dim);
         }}
@@ -1795,7 +2031,7 @@ def generate_html_report(output_dir: str) -> str | None:
             if (note) {{
                 var fam = sensSelectedFamily[trt];
                 if (fam) {{
-                    note.innerHTML = '<strong>Note:</strong> the treatment variable of the PLR is f&#772;(T; &alpha;&#770;) (family: ' + fam + '); the bounds are conditional on the selected shape &alpha;&#770; (see Diag2 in the 000_saturation tab for shape uncertainty).';
+                    note.innerHTML = '<strong>Note:</strong> the treatment variable of the PLR is f&#772;(T; &alpha;&#770;) (family: ' + escHtml(fam) + '); the bounds are conditional on the selected shape &alpha;&#770; (see Diag2 in the 000_saturation tab for shape uncertainty).';
                     note.style.display = 'block';
                 }} else {{
                     note.style.display = 'none';
@@ -1880,11 +2116,16 @@ def generate_html_report(output_dir: str) -> str | None:
             }} else if (dim.startsWith('item:')) {{
                 prefix = 'item_' + dim.substring(5);
             }}
+            // Simple optimizer only.
             updateImgByPath('img_' + t + '_007', base + prefix + '_timeseries_spend_vs_est.png');
+            // Saturation-aware optimizer only: the treatment in its own unit.
+            updateImgByPath('img_' + t + '_007_treatment', base + prefix + '_original_vs_optimal_treatment.png');
             updateImgByPath('img_' + t + '_007_outcome', base + prefix + '_' + metadata_outcome_col + '.png');
             updateImgByPath('img_' + t + '_007_before_after', base + prefix + '_timeseries_spend_before_after.png');
             updateImgByPath('img_' + t + '_007_incremental_before_after', base + prefix + '_timeseries_incremental_effect_before_after.png');
             updateImgByPath('img_' + t + '_007_roi_before_after', base + prefix + '_timeseries_roi_before_after.png');
+            // Only when a gross margin was given.
+            updateImgByPath('img_' + t + '_007_profit_before_after', base + prefix + '_timeseries_incremental_gross_profit_before_after.png');
             renderOptMetrics('opt_metrics_' + t + '_007', t, dim);
             renderYearlyMatrix('yearly_matrix_' + t + '_007', t, dim);
         }}

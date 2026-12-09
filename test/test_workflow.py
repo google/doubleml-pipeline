@@ -124,15 +124,18 @@ class WorkflowTest(unittest.TestCase):
     self.orchestrator._validate_treatments(self.df)
 
   def test_validate_treatments_percentage_invalid_values(self):
-    """Tests treatment validation for invalid percentage values."""
+    """A percentage treatment is a rate with 0 <= rate < 1."""
     self.orchestrator.treatment_types = {"T1": "percentage"}
     self.orchestrator.sales_col = "sales"
 
-    invalid_df = self.df.copy()
-    invalid_df.loc[0, "T1"] = 1.5  # Outside [0.0, 1.0]
-
-    with self.assertRaisesRegex(ValueError, "contains values outside"):
-      self.orchestrator._validate_treatments(invalid_df)
+    # A rate of 1.0 gives the whole price away: the sales after the discount
+    # are 0 and its cost `sales * d / (1 - d)` is undefined.
+    for bad in (-0.1, 1.0, 1.5):
+      with self.subTest(rate=bad):
+        invalid_df = self.df.copy()
+        invalid_df.loc[0, "T1"] = bad
+        with self.assertRaisesRegex(ValueError, "0 <= rate < 1"):
+          self.orchestrator._validate_treatments(invalid_df)
 
   def test_validate_treatments_missing_sales_col(self):
     """Tests treatment validation missing sales column for percentage type."""
@@ -808,7 +811,7 @@ class OptimizationSettingsTest(unittest.TestCase):
           )
 
   def test_treatment_lag_warning(self):
-    """A <d_col>_l<p> covariate triggers the no-carryover warning in Phase 4."""
+    """A <d_col>_l<p> covariate triggers the no-carryover warning."""
     orch = workflow.CausalWorkflowOrchestrator(
         optimize=True,
         saturation_config={"saturation": {"family": "tanh"}},
@@ -846,6 +849,40 @@ class OptimizationSettingsTest(unittest.TestCase):
       orch_plain._warn_treatment_lag_covariates()  # pylint: disable=protected-access
       orch_linear._warn_treatment_lag_covariates()  # pylint: disable=protected-access
     self.assertEqual(len(caught), 0)
+
+  def test_treatment_lag_warning_comes_before_the_price_step(self):
+    """The lag of a `price` treatment is found under the name it was given.
+
+    The price step renames the treatment `T1` to `T1_gap`; from then on the
+    covariate `T1_l1` no longer reads as a lag of the treatment.  The warning
+    is therefore given at the start of the run, before that step.
+    """
+    orch = workflow.CausalWorkflowOrchestrator(
+        optimize=True,
+        saturation_config={"saturation": {"family": "tanh"}},
+        treatment_types={"T1": "price"},
+        sales_col="Y",
+        **self._kwargs(x_cols_list=[["X1", "T1_l1"]]),
+    )
+    df = pd.DataFrame({
+        "Y": [10.0, 12.0, 11.0, 13.0],
+        "T1": [100.0, 90.0, 95.0, 100.0],
+        "T1_l1": [100.0, 100.0, 90.0, 95.0],
+        "X1": [1.0, 2.0, 3.0, 4.0],
+    })
+    scaler = scalers.CausalDataScaler(standardize_cols=["X1"])
+    # The run is stopped at the price step: the warning must be out by then.
+    with mock.patch.object(
+        orch, "_apply_price_treatments", side_effect=_StopAtPriceStepError
+    ), warnings.catch_warnings(record=True) as caught:
+      warnings.simplefilter("always")
+      with self.assertRaises(_StopAtPriceStepError):
+        orch.run_full_pipeline(df=df, scaler=scaler)
+    messages = [
+        str(w.message) for w in caught if "no carryover" in str(w.message)
+    ]
+    self.assertEqual(len(messages), 1)
+    self.assertIn("T1: ['T1_l1']", messages[0])
 
   def test_threshold_roi_default_is_one_for_every_path(self):
     """opt_threshold_roi defaults to 1.0 regardless of optimizer mode."""
@@ -940,6 +977,464 @@ class OptimizationSettingsTest(unittest.TestCase):
     none = workflow.CausalWorkflowOrchestrator(geo_col="geo", **self._kwargs())
     self.assertIsNone(none.opt_geos)
     self.assertIsNone(none.opt_items)
+
+
+class GrossMarginSettingsTest(unittest.TestCase):
+  """The threshold and the gross margin, the defaults by type, the cost."""
+
+  # pylint: disable=protected-access
+
+  def _orch(self, ttype="spend", **extra):
+    """An orchestrator with one treatment `T1` of type `ttype`."""
+    kwargs = dict(
+        y_col="Y",
+        d_cols=["T1"],
+        x_cols_list=[["X1"]],
+        ml_models_y=["rf"],
+        ml_models_t=["rf"],
+        n_folds_list=[2],
+        output_dir="/tmp/unused_gross_margin",
+        optimize=True,
+        saturation_config={"saturation": {"family": "tanh"}},
+    )
+    if ttype != "spend":
+      kwargs.update(
+          treatment_types={"T1": ttype},
+          treatment_spend_cols={"T1": "C1"},
+          sales_col="Y",
+      )
+    kwargs.update(extra)
+    return workflow.CausalWorkflowOrchestrator(**kwargs)
+
+  def _frame(self, n=12):
+    rate = np.linspace(0.0, 0.33, n)
+    sales = np.linspace(100.0, 210.0, n)
+    return pd.DataFrame({
+        "Y": sales,
+        "T1": rate,
+        "C1": sales * rate / (1.0 - rate),
+        "X1": np.arange(n, dtype=float),
+        "margin": np.where(np.arange(n) % 2 == 0, 0.25, 0.5),
+        "roi_floor": np.where(np.arange(n) % 2 == 0, 3.0, 1.0),
+        "bench": 100.0,
+        "revenue": sales * 2.0,
+    })
+
+  def test_defaults_follow_the_treatment_type(self):
+    """The defaults of budget_mode and threshold_roi_type follow the type.
+
+    spend / impressions: fixed, average; price / percentage: roi_target,
+    marginal.  A value from the caller wins.
+    """
+    for ttype, mode, roi_type in (
+        ("spend", "fixed", "average"),
+        ("impressions", "fixed", "average"),
+        ("price", "roi_target", "marginal"),
+        ("percentage", "roi_target", "marginal"),
+    ):
+      with self.subTest(treatment_type=ttype):
+        orch = self._orch(ttype)
+        self.assertFalse(orch.simple_optimization)
+        self.assertEqual(orch.budget_mode, mode)
+        self.assertEqual(orch.threshold_roi_type, roi_type)
+        self.assertFalse(orch.budget_mode_given)
+        self.assertFalse(orch.threshold_roi_type_given)
+        self.assertEqual(orch.opt_threshold_roi, 1.0)
+        self.assertEqual(orch.opt_threshold_roi_source, "default")
+        given = self._orch(
+            ttype,
+            saturation_config={
+                "saturation": {"family": "tanh"},
+                "optimization": {
+                    "budget_mode": "fixed",
+                    "threshold_roi_type": "average",
+                },
+            },
+        )
+        self.assertEqual(given.budget_mode, "fixed")
+        self.assertEqual(given.threshold_roi_type, "average")
+        self.assertTrue(given.budget_mode_given)
+        self.assertTrue(given.threshold_roi_type_given)
+    # A threshold given directly is recorded as such.
+    orch = self._orch(opt_threshold_roi=2.0)
+    self.assertEqual(orch.opt_threshold_roi_source, "opt_threshold_roi")
+
+  def test_roi_target_default_needs_a_positive_threshold(self):
+    """The roi_target default of a discount rejects r = 0 where it runs."""
+    with self.assertRaisesRegex(ValueError, "default budget_mode"):
+      self._orch("percentage", opt_threshold_roi=0.0)
+    # With budget_mode = "fixed", or with the simple optimizer (which has no
+    # budget_mode), a threshold of 0 keeps working.
+    orch = self._orch(
+        "percentage",
+        opt_threshold_roi=0.0,
+        saturation_config={
+            "saturation": {"family": "tanh"},
+            "optimization": {"budget_mode": "fixed"},
+        },
+    )
+    self.assertEqual(orch.opt_threshold_roi, 0.0)
+    orch = self._orch(
+        "percentage", opt_threshold_roi=0.0, saturation_config=None
+    )
+    self.assertTrue(orch.simple_optimization)
+    self.assertEqual(orch.opt_threshold_roi, 0.0)
+
+  def test_gross_margin_gives_the_threshold(self):
+    """r = 1 / m outside the sales, (1 - m) / m for a discount."""
+    for ttype, threshold, formula in (
+        ("spend", 2.5, "1 / m"),
+        ("impressions", 2.5, "1 / m"),
+        ("price", 1.5, "(1 - m) / m"),
+        ("percentage", 1.5, "(1 - m) / m"),
+    ):
+      with self.subTest(treatment_type=ttype):
+        orch = self._orch(ttype, opt_gross_margin=0.4)
+        self.assertAlmostEqual(orch.opt_threshold_roi, threshold)
+        self.assertEqual(orch.opt_gross_margin, 0.4)
+        self.assertIsNone(orch.opt_gross_margin_col)
+        self.assertEqual(orch.opt_threshold_roi_source, "opt_gross_margin")
+        self.assertEqual(orch.opt_threshold_roi_formula, formula)
+        # A margin makes the threshold the break-even point of the last unit
+        # of cost: "marginal" unless the caller chose the type.
+        self.assertEqual(orch.threshold_roi_type, "marginal")
+        self.assertFalse(orch.threshold_roi_type_given)
+        average = self._orch(
+            ttype,
+            opt_gross_margin=0.4,
+            saturation_config={
+                "saturation": {"family": "tanh"},
+                "optimization": {"threshold_roi_type": "average"},
+            },
+        )
+        self.assertEqual(average.threshold_roi_type, "average")
+        self.assertAlmostEqual(average.opt_threshold_roi, threshold)
+        threshold_roi, margin, record = orch._threshold_roi_for(
+            "T1", self._frame()
+        )
+        self.assertAlmostEqual(threshold_roi, threshold)
+        self.assertEqual(margin, 0.4)
+        self.assertEqual(
+            record,
+            {
+                "source": "opt_gross_margin",
+                "formula": formula,
+                "threshold_roi_column": None,
+                "gross_margin_column": None,
+            },
+        )
+    # The simple optimizer uses the same threshold.
+    simple = self._orch(opt_gross_margin=0.4, saturation_config=None)
+    self.assertTrue(simple.simple_optimization)
+    self.assertAlmostEqual(simple.opt_threshold_roi, 2.5)
+    # Without a margin the threshold is passed on as given.
+    threshold_roi, margin, record = self._orch(
+        opt_threshold_roi=1.8
+    )._threshold_roi_for("T1", self._frame())
+    self.assertEqual((threshold_roi, margin), (1.8, None))
+    self.assertEqual(record["source"], "opt_threshold_roi")
+    self.assertIsNone(record["formula"])
+
+  def test_gross_margin_validation(self):
+    """Either the margin or the threshold; the margin with 0 < m < 1."""
+    with self.assertRaisesRegex(ValueError, "both given"):
+      self._orch(opt_gross_margin=0.4, opt_threshold_roi=2.5)
+    # A margin of 0 or less, or of 1 (100%) or more, is not a gross margin of
+    # a business; it is rejected for every treatment type and budget_mode.
+    for bad in (
+        0.0, -0.1, 1, 1.0, 1.5, float("nan"), float("inf"), True, [0.5], ""
+    ):
+      for ttype in ("spend", "percentage"):
+        with self.subTest(opt_gross_margin=bad, treatment_type=ttype):
+          with self.assertRaisesRegex(
+              ValueError, "greater than 0 and less than 1"
+          ):
+            self._orch(ttype, opt_gross_margin=bad)
+    with self.assertRaisesRegex(ValueError, "greater than 0 and less than 1"):
+      self._orch(
+          "percentage",
+          opt_gross_margin=1.0,
+          saturation_config={
+              "saturation": {"family": "tanh"},
+              "optimization": {"budget_mode": "fixed"},
+          },
+      )
+
+  def test_gross_margin_gives_one_threshold_per_treatment(self):
+    """Each treatment gets the threshold of the formula of its own type."""
+
+    def two_treatments(**extra):
+      kwargs = dict(
+          y_col="Y",
+          d_cols=["T1", "T2"],
+          x_cols_list=[["X1"], ["X1"]],
+          ml_models_y=["rf"],
+          ml_models_t=["rf"],
+          n_folds_list=[2],
+          output_dir="/tmp/unused_gross_margin",
+          treatment_types={"T2": "percentage"},
+          treatment_spend_cols={"T2": "C1"},
+          sales_col="Y",
+      )
+      kwargs.update(extra)
+      return workflow.CausalWorkflowOrchestrator(**kwargs)
+
+    # `T1` is spend (r = 1 / m), `T2` a percentage (r = (1 - m) / m).
+    orch = two_treatments(opt_gross_margin=0.4)
+    by_treatment = orch.threshold_roi_by_treatment()
+    self.assertEqual(list(by_treatment), ["T1", "T2"])
+    self.assertAlmostEqual(by_treatment["T1"], 2.5)
+    self.assertAlmostEqual(by_treatment["T2"], 1.5)
+    # No single number or formula holds for both treatments.
+    self.assertIsNone(orch.opt_threshold_roi)
+    self.assertIsNone(orch.opt_threshold_roi_formula)
+    # Phase 4 uses the same values.
+    df = self._frame()
+    for d_col in ("T1", "T2"):
+      self.assertEqual(
+          orch._threshold_roi_for(d_col, df)[0], by_treatment[d_col]
+      )
+    # Two treatments of one type share the number and the formula.
+    same = two_treatments(
+        opt_gross_margin=0.4,
+        treatment_types={"T1": "percentage", "T2": "percentage"},
+        treatment_spend_cols={"T1": "C1", "T2": "C1"},
+    )
+    self.assertAlmostEqual(same.opt_threshold_roi, 1.5)
+    self.assertEqual(same.opt_threshold_roi_formula, "(1 - m) / m")
+    # A threshold given directly holds for every treatment.
+    given = two_treatments(opt_threshold_roi=1.8)
+    self.assertEqual(given.threshold_roi_by_treatment(), {"T1": 1.8, "T2": 1.8})
+    self.assertEqual(given.opt_threshold_roi, 1.8)
+    self.assertIsNone(given.opt_threshold_roi_formula)
+    # A gross margin column: one threshold per row, so no number.
+    column = two_treatments(opt_gross_margin="margin")
+    self.assertEqual(
+        column.threshold_roi_by_treatment(), {"T1": None, "T2": None}
+    )
+    self.assertIsNone(column.opt_threshold_roi)
+
+  def test_gross_margin_column(self):
+    """One margin per row, for every budget_mode; the values are checked."""
+    df = self._frame()
+    orch = self._orch("percentage", opt_gross_margin="margin")
+    self.assertEqual(orch.opt_gross_margin_col, "margin")
+    self.assertEqual(orch.opt_gross_margin, "margin")
+    self.assertIsNone(orch.opt_threshold_roi_col)
+    self.assertIsNone(orch.opt_threshold_roi)
+    self.assertEqual(orch.budget_mode, "roi_target")
+    self.assertEqual(orch.threshold_roi_type, "marginal")
+    orch._validate_columns(df)
+    orch._validate_threshold_columns(df)
+    threshold_roi, margin, record = orch._threshold_roi_for("T1", df)
+    np.testing.assert_allclose(margin, df["margin"])
+    np.testing.assert_allclose(threshold_roi, (1 - margin) / margin)
+    self.assertEqual(record["gross_margin_column"], "margin")
+    self.assertIsNone(record["threshold_roi_column"])
+    self.assertEqual(record["formula"], "(1 - m) / m")
+    self.assertEqual(
+        orch._threshold_text(threshold_roi), "per row (median 2)"
+    )
+    # A missing column is reported with the parameter name.
+    with self.assertRaisesRegex(ValueError, "opt_gross_margin"):
+      orch._validate_columns(df.drop(columns=["margin"]))
+    # A value of 0 or less, of 1 or more, missing or not numeric.
+    for bad in (0.0, -0.2, 1.0, 1.5, np.nan, "x"):
+      with self.subTest(value=bad):
+        broken = df.copy()
+        broken["margin"] = broken["margin"].astype(object)
+        broken.loc[3, "margin"] = bad
+        with self.assertRaisesRegex(
+            ValueError,
+            "opt_gross_margin = 'margin': 1 of 12 row.s. hold no gross margin",
+        ):
+          orch._validate_threshold_columns(broken)
+    # A fixed budget (the default of a spend treatment), roi_target and the
+    # simple optimizer all accept a column.
+    spend = self._orch(opt_gross_margin="margin")
+    self.assertEqual(spend.budget_mode, "fixed")
+    np.testing.assert_allclose(
+        spend._threshold_roi_for("T1", df)[0], 1 / df["margin"]
+    )
+    target = self._orch(
+        opt_gross_margin="margin",
+        saturation_config={
+            "saturation": {"family": "tanh"},
+            "optimization": {"budget_mode": "roi_target"},
+        },
+    )
+    self.assertEqual(target.opt_gross_margin_col, "margin")
+    simple = self._orch(opt_gross_margin="margin", saturation_config=None)
+    self.assertEqual(simple.opt_gross_margin_col, "margin")
+
+  def test_threshold_column(self):
+    """One threshold per row, for every budget_mode; the values are checked."""
+    df = self._frame()
+    for ttype, mode in (("spend", "fixed"), ("percentage", "roi_target")):
+      with self.subTest(treatment_type=ttype):
+        orch = self._orch(ttype, opt_threshold_roi="roi_floor")
+        self.assertEqual(orch.opt_threshold_roi_col, "roi_floor")
+        self.assertEqual(orch.opt_threshold_roi_source, "opt_threshold_roi")
+        self.assertEqual(orch.budget_mode, mode)
+        # No single number holds for the run or for a treatment.
+        self.assertIsNone(orch.opt_threshold_roi)
+        self.assertEqual(orch.threshold_roi_by_treatment(), {"T1": None})
+        self.assertIsNone(orch.opt_threshold_roi_formula)
+        self.assertIsNone(orch.opt_gross_margin)
+        orch._validate_columns(df)
+        orch._validate_threshold_columns(df)
+        threshold_roi, margin, record = orch._threshold_roi_for("T1", df)
+        np.testing.assert_array_equal(threshold_roi, df["roi_floor"])
+        self.assertIsNone(margin)
+        self.assertEqual(
+            record,
+            {
+                "source": "opt_threshold_roi",
+                "formula": None,
+                "threshold_roi_column": "roi_floor",
+                "gross_margin_column": None,
+            },
+        )
+    # `margin` holds the gross margins of these thresholds for a discount (r
+    # = (1 - m) / m: 25% <-> 3, 50% <-> 1): both columns give the same
+    # thresholds.
+    np.testing.assert_allclose(
+        self._orch("percentage", opt_gross_margin="margin")._threshold_roi_for(
+            "T1", df
+        )[0],
+        df["roi_floor"],
+    )
+    orch = self._orch(opt_threshold_roi="roi_floor")
+    # A missing column is reported with the parameter name.
+    with self.assertRaisesRegex(ValueError, "opt_threshold_roi"):
+      orch._validate_columns(df.drop(columns=["roi_floor"]))
+    # A value of 0 or less, missing, infinite or not numeric.  A threshold of
+    # 0 ("no requirement") is a setting of the whole run: the number 0.
+    for bad in (0.0, -0.5, np.nan, np.inf, "x"):
+      with self.subTest(value=bad):
+        broken = df.copy()
+        broken["roi_floor"] = broken["roi_floor"].astype(object)
+        broken.loc[3, "roi_floor"] = bad
+        with self.assertRaisesRegex(
+            ValueError,
+            "opt_threshold_roi = 'roi_floor': 1 of 12 row.s. hold no ROI"
+            " threshold greater than 0",
+        ):
+          orch._validate_threshold_columns(broken)
+    # The simple optimizer accepts a column as well.
+    simple = self._orch(opt_threshold_roi="roi_floor", saturation_config=None)
+    self.assertEqual(simple.opt_threshold_roi_col, "roi_floor")
+    # A threshold is a number that is 0 or more, or the name of a column.
+    for bad in ("", True, [1.0], -0.5, float("nan"), float("inf")):
+      with self.subTest(opt_threshold_roi=bad):
+        with self.assertRaisesRegex(
+            ValueError, "a number that is 0 or more .*, or the name of a column"
+        ):
+          self._orch(opt_threshold_roi=bad)
+    # A threshold column and a gross margin are two sources of one number.
+    with self.assertRaisesRegex(ValueError, "both given"):
+      self._orch(opt_threshold_roi="roi_floor", opt_gross_margin=0.4)
+
+  def test_run_full_pipeline_checks_the_threshold_column_before_any_work(self):
+    """A row without an ROI threshold stops the run before Phase 0."""
+    df = self._frame()
+    df.loc[3, "roi_floor"] = 0.0
+    orch = self._orch(opt_threshold_roi="roi_floor")
+    scaler = scalers.CausalDataScaler(standardize_cols=["X1"])
+    buffer = io.StringIO()
+    with mock.patch.object(
+        orch,
+        "_run_phase0",
+        side_effect=AssertionError("The run went on to Phase 0."),
+    ), contextlib.redirect_stdout(buffer):
+      with self.assertRaisesRegex(
+          ValueError,
+          "opt_threshold_roi = 'roi_floor': 1 of 12 row.s. hold no ROI"
+          " threshold greater than 0",
+      ):
+        orch.run_full_pipeline(df=df, scaler=scaler)
+    self.assertNotIn("Starting DML Pipeline", buffer.getvalue())
+
+  def test_cost_function_selection(self):
+    """The cost function follows the treatment type and the cost column."""
+    df = self._frame()
+
+    def cost_for(orch, frame=df):
+      return orch._cost_function_for("T1", frame)
+
+    # spend: the treatment is the money.
+    info = cost_for(self._orch())
+    self.assertEqual(info["cost_function"], "treatment")
+    # impressions: always the unit cost of the row.
+    info = cost_for(self._orch("impressions"))
+    self.assertEqual(info["cost_function"], "fixed_unit_cost")
+    self.assertEqual(info["cost_column"], "C1")
+    self.assertIsNone(info["n_rows_cost_formula_checked"])
+    # percentage: the cost column equals sales * d / (1 - d) on every row.
+    info = cost_for(self._orch("percentage"))
+    self.assertEqual(info["cost_function"], "sales_coupled")
+    self.assertIsNone(info["cost_scale_col"])
+    self.assertEqual(info["n_rows_cost_formula_checked"], 12)
+    self.assertEqual(info["n_rows_cost_formula_match"], 12)
+    self.assertIn("on all 12 rows", info["cost_function_reason"])
+    # One row that differs (a coupon, a rounded amount): the unit cost.
+    other = df.copy()
+    other.loc[5, "C1"] *= 0.5
+    info = cost_for(self._orch("percentage"), other)
+    self.assertEqual(info["cost_function"], "fixed_unit_cost")
+    self.assertEqual(info["n_rows_cost_formula_match"], 11)
+    self.assertIn("on 11 of 12 rows", info["cost_function_reason"])
+    # The cost follows the sales through the outcome: y_col must be sales_col.
+    info = cost_for(self._orch("percentage", sales_col="revenue"))
+    self.assertEqual(info["cost_function"], "fixed_unit_cost")
+    # Only the row without a discount (and without a cost) matches.
+    self.assertEqual(info["n_rows_cost_formula_match"], 1)
+    matching = df.copy()
+    matching["C1"] = matching["revenue"] * matching["T1"] / (1 - matching["T1"])
+    info = cost_for(self._orch("percentage", sales_col="revenue"), matching)
+    self.assertEqual(info["cost_function"], "fixed_unit_cost")
+    self.assertEqual(info["n_rows_cost_formula_match"], 12)
+    self.assertEqual(
+        info["cost_function_reason"], "the outcome is not sales_col"
+    )
+    # A lagged discount (`T1_l1`): its cost was paid in an earlier period, so
+    # the unit cost applies although the cost column follows the sales on
+    # every row.
+    orch = self._orch(
+        "percentage",
+        d_cols=["T1_l1"],
+        treatment_types={"T1_l1": "percentage"},
+        treatment_spend_cols={"T1_l1": "C1"},
+    )
+    info = orch._cost_function_for(
+        "T1_l1", df.rename(columns={"T1": "T1_l1"})
+    )
+    self.assertEqual(info["cost_function"], "fixed_unit_cost")
+    self.assertEqual(info["n_rows_cost_formula_match"], 12)
+    self.assertEqual(info["cost_function_reason"], "a lagged treatment")
+    # price: sales-coupled when the pipeline built the cost itself.
+    for record, want, scale_col in (
+        ({"cost_source": "auto", "lag": 0, "benchmark_column": "bench"},
+         "sales_coupled", "bench"),
+        ({"cost_source": "user", "lag": 0, "benchmark_column": "bench"},
+         "fixed_unit_cost", None),
+        ({"cost_source": "auto", "lag": 1, "benchmark_column": "bench"},
+         "fixed_unit_cost", None),
+        ({"cost_source": "auto", "lag": 0, "benchmark_column": "missing"},
+         "fixed_unit_cost", None),
+        ({}, "fixed_unit_cost", None),
+    ):
+      with self.subTest(record=record):
+        orch = self._orch("price")
+        orch._price_benchmark_records = {"T1": record}
+        info = cost_for(orch)
+        self.assertEqual(info["cost_function"], want)
+        self.assertEqual(info["cost_scale_col"], scale_col)
+    orch = self._orch("price", sales_col="revenue")
+    orch._price_benchmark_records = {
+        "T1": {"cost_source": "auto", "lag": 0, "benchmark_column": "bench"}
+    }
+    self.assertEqual(cost_for(orch)["cost_function"], "fixed_unit_cost")
 
 
 class HparamPolicyArgumentTest(unittest.TestCase):
@@ -1479,6 +1974,10 @@ class Diag6Test(unittest.TestCase):
       # The treatment Phases 1-3 receive is fbar in [0, >1), not raw spend.
       self.assertLess(float(df_fit["spend"].max()), 10.0)
       self.assertGreater(float(df["spend"].max()), 10.0)
+
+
+class _StopAtPriceStepError(Exception):
+  """Raised by a patched price step to end a run there."""
 
 
 class _StopAfterPhase1InputsError(Exception):

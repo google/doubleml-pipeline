@@ -266,6 +266,29 @@ def optimization_dir(
   if (meta.get("treatment_types") or {}).get(d_col) == "spend":
     return p4 / "graph" / "007_optimization"
   return p4 / "roi_output" / d_col / "007_optimization"
+
+
+def threshold_for(meta: dict[str, object], d_col: str) -> float | None:
+  """The ROI threshold of one treatment; None when it differs by row."""
+  by_treatment = meta.get("opt_threshold_roi_by_treatment")
+  if by_treatment is not None:
+    return by_treatment.get(d_col)
+  # Runs written before the per-treatment record: one value for the run.
+  return meta.get("opt_threshold_roi")
+
+
+def break_even_gross_margin(
+    roi: float | None, treatment_type: str
+) -> float | None:
+  """The gross margin at which a return of `roi` per unit of cost breaks even."""
+  if roi is None or roi <= 0:
+    return None
+  if treatment_type in ("price", "percentage"):
+    # The cost is revenue that was never collected:
+    # profit = m * KPI - (1 - m) * cost.
+    return 1.0 / (1.0 + roi)
+  # The cost is paid on top: profit = m * KPI - cost.  No margin above 100%.
+  return 1.0 / roi if roi >= 1 else None
 ```
 
 -   **Simple vs. Saturation Optimizer & Warnings:** Check
@@ -275,9 +298,17 @@ def optimization_dir(
     true` or `linear_fallback`), rows in `periods_start_date..periods_end_date`
     with `kpi / spend < threshold_roi` have spend and KPI cut to zero (no
     redistribution); under saturation optimization, inspect
-    `optimized_<d>_spend` and `optimized_incremental_KPI_<d>` in
-    `consolidated_1a_full_df.csv` plus `K`, `K_out`, `unspent_budget`, and
-    `marginal_roi_at_optimum` in `optimization_metrics.csv`. Flag explicitly if
+    `optimized_<d>_spend` (the cost of the optimized treatment) and
+    `optimized_incremental_KPI_<d>` in `consolidated_1a_full_df.csv` plus
+    `budget_mode`, `threshold_roi_type`, `cost_function`, `threshold_roi`,
+    `budget`, `allocated_cost`, `unspent_budget`, `marginal_roi_at_optimum`,
+    `n_rows_fixed_zero_treatment` and `n_rows_fixed_no_cost` in
+    `optimization_metrics.csv` (`budget`, `unspent_budget` and
+    `marginal_roi_at_optimum` are empty under `budget_mode == "roi_target"`).
+    With a gross margin the same files carry `incremental_gross_profit_<d>`
+    and `optimized_incremental_gross_profit_<d>`: `m * KPI - cost` for
+    `spend` / `impressions`, `m * KPI - (1 - m) * cost` for `price` /
+    `percentage`. Flag explicitly if
     `kpi_after > 2.0 * kpi_before` (model-implied upper bound), if `kpi_before <=
     0 < kpi_after`, or if `> 30%` of spending units are cut to zero.
 -   **Phase 0 Multi-Treatment Path:** Read

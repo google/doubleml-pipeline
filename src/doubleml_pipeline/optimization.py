@@ -40,13 +40,19 @@ incremental KPI and ROI per calendar year and in total) that the HTML report
 renders as a matrix.
 
 .. note::
-   :func:`optimize_saturation` supports ``treatment_type="spend"`` only.  The
-   allocator budgets the treatment column directly, which presupposes
-   ``g(T) = T`` -- the treatment *is* the money.  ``"percentage"``,
-   ``"impressions"`` and ``"price"`` would need a cost model
-   ``spend = g(treatment)`` to express the budget in currency; until that is
-   specified the orchestrator forces ``simple_optimization=True`` for those
-   types, i.e. routes them to :func:`optimize`.
+   The budget and the ROI of :func:`optimize_saturation` count money.  For
+   ``treatment_type="spend"`` the treatment is the money.  For
+   ``"impressions"``, ``"price"`` and ``"percentage"`` a cost function turns
+   the treatment ``T_t`` of a unit into money ``C_t(T_t)`` (``COST_FUNCTIONS``:
+   the unit cost of the row times the treatment, or the sales-coupled cost of
+   a discount on all sales); the orchestrator selects it.  A row without
+   treatment keeps none: the data do not say what its treatment would cost.
+
+Both optimizers take the ROI threshold ``r`` either directly or from a gross
+margin ``m`` (:func:`threshold_from_margin`); with a margin they also report
+the incremental gross profit before and after the optimization
+(:func:`incremental_gross_profit`, the chart
+``*_timeseries_incremental_gross_profit_before_after.png``).
 
 The saturation-aware part
 
@@ -58,8 +64,11 @@ The saturation-aware part
   r``; ``marginal``: ``theta_t fbar'(T) >= r``), ``T_bar_t^eff =
   min(T_bar_t, T_t^r)``; ``budget_mode`` ``fixed`` (``K = (1 +
   budget_increment) x actual total``, one KKT pass with a single bisection
-  on ``mu``; ``budget_reallocate`` chooses between ``K' = K`` with
-  ``T_bar_t^eff`` and ``K' = K_+`` with ``T_bar_t`` followed by the
+  on the multiplier of the budget: under ``average`` the funded units share
+  one marginal ROI ``mu``, under ``marginal`` unit ``t`` gets ``r_t + nu /
+  m_t``, which maximizes the incremental gross profit; ``budget_reallocate``
+  chooses between ``K' = K`` and ``K' = K_+`` and, under ``average``,
+  between the caps ``T_bar_t^eff`` and the caps ``T_bar_t`` followed by the
   truncation ``min(T^(1), T_t^r)``) and ``roi_target`` (``T_t* =
   T_bar_t^eff``, no budget).  The former greedy "exclude below the threshold
   -> re-solve -> iterate" loop no longer exists
@@ -68,7 +77,8 @@ The saturation-aware part
   ``consolidated_1a_full_df.csv``;
 * writes ``optimization_metrics.csv`` including the incremental-KPI / ROI
   columns next to the actual and optimized total cost, and the statistics
-  ``threshold_roi_type``, ``budget_mode``, ``K``, ``K_out``,
+  ``threshold_roi_type``, ``budget_mode``, ``budget`` (the budget ``K``),
+  ``allocated_cost`` (the money the allocation costs),
   ``unspent_budget``, ``marginal_roi_at_optimum``,
   ``n_units_excluded_negative_roi``, ``n_units_capped_by_roi``;
 * draws the charts.  Each dimension (every geo, every
@@ -82,8 +92,9 @@ The saturation-aware part
 
 from collections.abc import Sequence
 import dataclasses
+import math
 import os
-from typing import Any, List, Optional, Tuple, Union
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 import matplotlib.dates as mdates
 import matplotlib.pyplot as plt
@@ -98,11 +109,14 @@ def optimize(
     treatment: str,
     treatment_amt: str,
     periods: tuple[str, str],
-    threshold_roi: float = 1.0,
+    threshold_roi: Union[float, Sequence[float]] = 1.0,
     other_cost_variables: Optional[Sequence[str]] = None,
     target_geo: str = "all",
     target_item: str = "all",
     outcome_col: Optional[str] = None,
+    treatment_type: str = "spend",
+    gross_margin: Optional[Union[float, Sequence[float]]] = None,
+    threshold_record: Optional[Dict[str, Any]] = None,
     **kwargs,
 ):
   """Simple ROI-threshold optimization across treatments.
@@ -119,7 +133,8 @@ def optimize(
     periods: A tuple of (start_date, end_date) specifying the optimization
       periods.
     threshold_roi: Minimum ROI threshold per row for optimization (default:
-      1.0).
+      1.0): one number, or one value per row of ``df_1a_consolidated`` (the
+      thresholds of a gross margin column).
     other_cost_variables: List of cost variables to consider.
     target_geo: Target geography for optimization (default: 'all').
     target_item: Target item for optimization (default: 'all').
@@ -128,6 +143,15 @@ def optimize(
       observed outcome with the projected outcome under the optimized spend,
       ``Y + (KPI_opt - KPI)`` -- the same chart, in the same position of the
       HTML report, as the saturation-aware optimizer's.
+    treatment_type: ``"spend"`` (default), ``"impressions"``, ``"price"`` or
+      ``"percentage"``.  For the other types than ``"spend"`` the yearly
+      summary also reports the treatment itself (a cut row has treatment 0).
+    gross_margin: The gross margin ``m`` (one number, or one value per row),
+      or ``None``.  When given, the incremental gross profit before and after
+      the optimization is charted and added to the outputs (see
+      :func:`incremental_gross_profit`).
+    threshold_record: Where ``threshold_roi`` comes from, for
+      ``optimization_metrics.csv`` (see :func:`threshold_columns`).
     **kwargs: Additional configuration parameters such as date_col, geo_col,
       item_col, sales_col, and out_dir.
   """
@@ -152,6 +176,17 @@ def optimize(
 
   start_date = pd.to_datetime(periods[0])
   end_date = pd.to_datetime(periods[1])
+
+  # The threshold and the gross margin of every row (a scalar is repeated).
+  threshold_all = pd.Series(
+      _per_row(threshold_roi, len(df_work)), index=df_work.index
+  )
+  margin_all = (
+      None
+      if gross_margin is None
+      else pd.Series(_per_row(gross_margin, len(df_work)), index=df_work.index)
+  )
+  threshold_text = _threshold_label(threshold_roi)
 
   # 1. Output 1: CSV metrics (threshold_roi applied per row / instance)
   df_opt = df_work[
@@ -204,7 +239,8 @@ def optimize(
       )
 
       total_cost = float(spend_vals.sum())
-      mask = row_roi < threshold_roi
+      sub_threshold = threshold_all.loc[df_sub.index].to_numpy(dtype=float)
+      mask = row_roi < sub_threshold
       reduction = float(spend_vals[mask].sum())
       optimized_total = total_cost - reduction
 
@@ -217,20 +253,39 @@ def optimize(
 
       increase_pct = reduction / total_cost_cv if total_cost_cv != 0 else 0.0
 
-      results.append({
+      sub_margin = (
+          None
+          if margin_all is None
+          else margin_all.loc[df_sub.index].to_numpy(dtype=float)
+      )
+      threshold_cols = threshold_columns(
+          sub_threshold, sub_margin, treatment_type, threshold_record
+      )
+      row = {
           "treatment": treatment,
           "other_cost_variables": other_cost_variables,
           "target_geo": g,
           "target_item": i,
           "periods_start_date": periods[0],
           "periods_end_date": periods[1],
-          "threshold_roi": threshold_roi,
+          "threshold_roi": threshold_cols.pop("threshold_roi"),
           "total_cost_of_treatment_in_periods": total_cost,
           "optimized_total_cost_of_treatment_in_periods": optimized_total,
           "reduction_of_cost_of_treatment": reduction,
           "total_cost_of_other_cost_variables": total_cost_cv,
           "increase_pct_of_total_cost_of_other_cost_variables": increase_pct,
-      })
+          "treatment_type": treatment_type,
+      }
+      row.update(threshold_cols)
+      if sub_margin is not None:
+        profit = incremental_gross_profit(
+            kpi_vals, spend_vals, sub_margin, treatment_type
+        )
+        row[f"incremental_gross_profit_{treatment}"] = float(profit.sum())
+        row[f"optimized_incremental_gross_profit_{treatment}"] = float(
+            profit[~mask].sum()
+        )
+      results.append(row)
 
   if results:
     df_results = pd.DataFrame(results)
@@ -259,6 +314,9 @@ def optimize(
   opt_spend_col = "__optimized_spend__"
   opt_kpi_col = "__optimized_kpi__"
   opt_outcome_col = "__optimized_outcome__"
+  opt_treatment_col = "__optimized_treatment__"
+  profit_col = "__gross_profit__"
+  opt_profit_col = "__optimized_gross_profit__"
   if has_roi_cols:
     spend_all = (
         pd.to_numeric(df_work[treatment_amt], errors="coerce")
@@ -279,11 +337,25 @@ def optimize(
     in_period_all = (
         (df_work[date_col] >= start_date) & (df_work[date_col] <= end_date)
     ).to_numpy()
-    keep_row_mask = (~in_period_all) | (row_roi_all >= threshold_roi)
+    keep_row_mask = (~in_period_all) | (
+        row_roi_all >= threshold_all.to_numpy(dtype=float)
+    )
     df_work[opt_spend_col] = np.where(keep_row_mask, spend_all, 0.0)
     # A cut row loses its spend AND the incremental KPI that spend produced.
     kpi_opt_all = np.where(keep_row_mask, kpi_all, 0.0)
     df_work[opt_kpi_col] = kpi_opt_all
+    if treatment in df_work.columns:
+      # A cut row has no treatment either (no discount, no impressions); a
+      # kept row keeps its actual treatment.
+      df_work[opt_treatment_col] = np.where(
+          keep_row_mask, _numeric(df_work[treatment]), 0.0
+      )
+    if margin_all is not None:
+      profit_all = incremental_gross_profit(
+          kpi_all, spend_all, margin_all.to_numpy(dtype=float), treatment_type
+      )
+      df_work[profit_col] = profit_all
+      df_work[opt_profit_col] = np.where(keep_row_mask, profit_all, 0.0)
     if outcome_col and outcome_col in df_work.columns:
       # Projected outcome under the optimized spend, the same bridge as the
       # saturation-aware optimizer's `optimized_<outcome>`: the observed
@@ -306,9 +378,12 @@ def optimize(
           opt_kpi_col,
           outcome_col,
           opt_outcome_col,
+          profit_col,
+          opt_profit_col,
       ]
       if col in df_work.columns
   }
+  has_profit = opt_profit_col in df_work.columns
 
   if date_col in df_work.columns and has_roi_cols:
     # Yearly before / after summary (spend, incremental KPI, ROI) per
@@ -324,6 +399,12 @@ def optimize(
         opt_spend_col=opt_spend_col,
         kpi_col=kpi_col,
         opt_kpi_col=opt_kpi_col,
+        treatment_col=treatment,
+        opt_treatment_col=opt_treatment_col,
+        treatment_agg=treatment_aggregation(treatment_type),
+        weight_col=sales_col,
+        profit_col=profit_col if has_profit else None,
+        opt_profit_col=opt_profit_col if has_profit else None,
         out_dir=opt_dir,
     )
     for level_type, level_val in levels_list:
@@ -381,7 +462,7 @@ def optimize(
           green_line,
           color="darkgreen",
           linewidth=3,
-          label=f"improved_Spend_with_roi_{threshold_roi}",
+          label=f"improved_Spend_with_roi_{threshold_text}",
       )
       ax.fill_between(
           df_ts[date_col],
@@ -396,7 +477,7 @@ def optimize(
       _style_timeseries_panel(
           ax,
           f"{title_prefix} Time Series with ROI Optimization"
-          f" (Threshold={threshold_roi})",
+          f" (Threshold={threshold_text})",
           "Amount",
       )
       _style_date_axis(ax)
@@ -434,6 +515,8 @@ def optimize(
           threshold_roi=threshold_roi,
           start_date=start_date,
           end_date=end_date,
+          profit_col=profit_col if has_profit else None,
+          opt_profit_col=opt_profit_col if has_profit else None,
       )
 
 
@@ -458,7 +541,285 @@ YEARLY_SUMMARY_COLUMNS = (
     "spend_after",
     "incremental_kpi_after",
     "roi_after",
+    # Non-spend treatments only (empty otherwise): the treatment itself,
+    # aggregated as `treatment_aggregation` says.
+    "treatment_aggregation",
+    "treatment_before",
+    "treatment_after",
+    # Only when a gross margin was given (empty otherwise).
+    "incremental_gross_profit_before",
+    "incremental_gross_profit_after",
 )
+
+# How the treatment of several rows becomes one number on the treatment chart
+# and in the yearly summary of a non-spend treatment.
+TREATMENT_AGG_SUM = "sum"
+TREATMENT_AGG_WEIGHTED_MEAN = "sales_weighted_mean"
+
+# The treatment types whose cost is a discount that the net sales already
+# exclude; the cost of the other types is paid outside the sales.
+DISCOUNT_TREATMENT_TYPES = ("price", "percentage")
+
+
+def treatment_aggregation(treatment_type: str) -> Optional[str]:
+  """Returns how the treatment of several rows is aggregated.
+
+  Impressions add up.  A ``percentage`` or a ``price`` gap does not: their
+  aggregate is the mean with the actual sales of the rows as weights.  For
+  ``spend`` the treatment is the cost, which is reported already.
+
+  Args:
+    treatment_type: ``"spend"``, ``"impressions"``, ``"price"`` or
+      ``"percentage"``.
+
+  Returns:
+    ``TREATMENT_AGG_SUM``, ``TREATMENT_AGG_WEIGHTED_MEAN``, or ``None`` for
+    ``"spend"`` (no separate treatment output).
+  """
+  if treatment_type == "impressions":
+    return TREATMENT_AGG_SUM
+  if treatment_type in DISCOUNT_TREATMENT_TYPES:
+    return TREATMENT_AGG_WEIGHTED_MEAN
+  return None
+
+
+def _aggregate_treatment(values: Any, weights: Any, how: str) -> float:
+  """Aggregates the treatment of a set of rows into one number.
+
+  Args:
+    values: The treatment of every row.
+    weights: The actual sales of every row (``None``: equal weights); only
+      used by ``TREATMENT_AGG_WEIGHTED_MEAN``.
+    how: ``TREATMENT_AGG_SUM`` or ``TREATMENT_AGG_WEIGHTED_MEAN``.
+
+  Returns:
+    The sum, or the weighted mean (the plain mean when no row has a positive
+    weight; ``0`` without rows).
+  """
+  values = _numeric(values)
+  if how == TREATMENT_AGG_SUM:
+    return float(values.sum())
+  if not values.size:
+    return 0.0
+  if weights is not None:
+    w = np.maximum(_numeric(weights), 0.0)
+    total = float(w.sum())
+    if total > 0.0:
+      return float((w * values).sum() / total)
+  return float(values.mean())
+
+
+def _per_row(value: Any, n_rows: int) -> np.ndarray:
+  """``value`` as a float array of length ``n_rows`` (a scalar is repeated)."""
+  arr = np.asarray(value, dtype=float)
+  if arr.ndim == 0:
+    return np.full(n_rows, float(arr))
+  arr = arr.reshape(-1)
+  if arr.shape[0] != n_rows:
+    raise ValueError(
+        f"Expected one value per row ({n_rows}), got {arr.shape[0]} values."
+    )
+  return arr.astype(float, copy=True)
+
+
+def _threshold_label(threshold_roi: Any) -> str:
+  """The ROI threshold as chart text: its value, or ``per row``."""
+  if isinstance(threshold_roi, (int, np.integer)) and not isinstance(
+      threshold_roi, bool
+  ):
+    return f"{threshold_roi}"
+  arr = np.asarray(threshold_roi, dtype=float)
+  if arr.ndim == 0:
+    return f"{round(float(arr), 6)}"
+  finite = arr[np.isfinite(arr)]
+  if finite.size and bool(np.all(finite == finite[0])):
+    return f"{round(float(finite[0]), 6)}"
+  return "per row"
+
+
+def _constant_threshold(threshold_roi: Any) -> Optional[float]:
+  """The single value of the ROI threshold, or ``None`` when it varies."""
+  if threshold_roi is None:
+    return None
+  arr = np.asarray(threshold_roi, dtype=float)
+  if arr.ndim == 0:
+    return float(arr)
+  finite = arr[np.isfinite(arr)]
+  if finite.size and bool(np.all(finite == finite[0])):
+    return float(finite[0])
+  return None
+
+
+def threshold_from_margin(gross_margin: Any, treatment_type: str) -> np.ndarray:
+  """Returns the break-even ROI threshold ``r`` of a gross margin ``m``.
+
+  The outcome is taken to be net sales (sales after discounts).
+
+  * ``spend`` / ``impressions``: the cost is paid outside the sales, so one
+    unit of cost breaks even at ``r = 1 / m`` units of incremental sales.
+  * ``price`` / ``percentage``: the cost ``C`` is a discount that the net
+    sales ``S`` already exclude.  Without the discount the sales would be
+    ``S + C`` and the cost of goods ``(1 - m)(S + C)``, so the gross profit is
+    ``S - (1 - m)(S + C) = m S - (1 - m) C`` and one unit of cost breaks even
+    at ``r = (1 - m) / m``.
+
+  Args:
+    gross_margin: ``m`` with ``0 < m < 1`` (scalar or array).
+    treatment_type: The treatment type.
+
+  Returns:
+    ``r``, shaped like ``gross_margin``.
+  """
+  m = np.asarray(gross_margin, dtype=float)
+  if treatment_type in DISCOUNT_TREATMENT_TYPES:
+    return (1.0 - m) / m
+  return 1.0 / m
+
+
+def margin_from_threshold(threshold: Any, treatment_type: str) -> np.ndarray:
+  """Returns the gross margin ``m`` whose break-even ROI is ``threshold``.
+
+  The inverse of :func:`threshold_from_margin`: ``m = 1 / r`` for ``spend`` /
+  ``impressions`` and ``m = 1 / (1 + r)`` for ``price`` / ``percentage``.  A
+  threshold and a gross margin are therefore the same number in two forms.
+
+  Args:
+    threshold: ``r >= 0`` (scalar or array).
+    treatment_type: The treatment type.
+
+  Returns:
+    ``m``, shaped like ``threshold`` (``inf`` where ``r = 0`` for ``spend`` /
+    ``impressions``: no margin breaks even at a threshold of 0).
+  """
+  r = np.asarray(threshold, dtype=float)
+  with np.errstate(divide="ignore"):
+    if treatment_type in DISCOUNT_TREATMENT_TYPES:
+      return 1.0 / (1.0 + r)
+    return 1.0 / r
+
+
+def threshold_formula(treatment_type: str) -> str:
+  """The formula of :func:`threshold_from_margin` as text."""
+  if treatment_type in DISCOUNT_TREATMENT_TYPES:
+    return "(1 - m) / m"
+  return "1 / m"
+
+
+def incremental_gross_profit(
+    incremental_kpi: Any, cost: Any, gross_margin: Any, treatment_type: str
+) -> np.ndarray:
+  """Returns the incremental gross profit of every row.
+
+  ``m * KPI - cost`` for ``spend`` / ``impressions`` and ``m * KPI - (1 - m)
+  * cost`` for ``price`` / ``percentage`` (see :func:`threshold_from_margin`
+  for the derivation), with the outcome in net sales.
+
+  Args:
+    incremental_kpi: The incremental outcome of every row.
+    cost: The cost of every row.
+    gross_margin: ``m`` (scalar, or one value per row).
+    treatment_type: The treatment type.
+
+  Returns:
+    The incremental gross profit per row.
+  """
+  kpi = np.asarray(incremental_kpi, dtype=float)
+  cost = np.asarray(cost, dtype=float)
+  m = np.asarray(gross_margin, dtype=float)
+  cost_share = (1.0 - m) if treatment_type in DISCOUNT_TREATMENT_TYPES else 1.0
+  return m * kpi - cost_share * cost
+
+
+def discount_cost_matches_sales(sales: Any, rate: Any, cost: Any) -> np.ndarray:
+  """Whether the cost of every row equals ``sales * d / (1 - d)``.
+
+  ``sales * d / (1 - d)`` is the money a discount at the rate ``d`` on ALL
+  sales of a row gives away (``sales`` are the sales after the discount); it
+  is what ``preprocessing.features.create_amount_from_pct`` computes.  A cost
+  column that satisfies it on every row is such a discount, and the
+  sales-coupled cost function applies; a coupon that only part of the sales
+  redeems does not satisfy it.
+
+  Args:
+    sales: The sales of every row (after the discount).
+    rate: The discount rate ``d`` of every row (below 1).
+    cost: The cost column of every row.
+
+  Returns:
+    One boolean per row: True where the two values differ by at most
+    ``COST_FORMULA_TOLERANCE`` times the larger of them (a row with ``d = 0``
+    and no cost matches); False where a value is missing or the rate is 1 or
+    more.
+  """
+  sales = pd.to_numeric(pd.Series(sales), errors="coerce").to_numpy(dtype=float)
+  rate = pd.to_numeric(pd.Series(rate), errors="coerce").to_numpy(dtype=float)
+  cost = pd.to_numeric(pd.Series(cost), errors="coerce").to_numpy(dtype=float)
+  with np.errstate(divide="ignore", invalid="ignore"):
+    expected = sales * rate / (1.0 - rate)
+    bound = COST_FORMULA_TOLERANCE * np.maximum(np.abs(cost), np.abs(expected))
+    close = np.abs(cost - expected) <= bound
+  finite = np.isfinite(sales) & np.isfinite(rate) & np.isfinite(cost)
+  return finite & (rate < 1.0) & close
+
+
+def threshold_columns(
+    threshold: Any,
+    gross_margin: Any,
+    treatment_type: str,
+    record: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+  """The columns of ``optimization_metrics.csv`` that describe the threshold.
+
+  Args:
+    threshold: The ROI threshold ``r`` of the rows a metrics row aggregates
+      (scalar or array).
+    gross_margin: The gross margin ``m`` of the same rows, or ``None`` when
+      the threshold was given directly.
+    treatment_type: The treatment type.
+    record: ``{"source": "opt_threshold_roi" | "opt_gross_margin" |
+      "default", "formula": ..., "threshold_roi_column": ...,
+      "gross_margin_column": ...}`` as resolved by the orchestrator (``None``:
+      the threshold was passed directly).
+
+  Returns:
+    ``threshold_roi`` (the median over the rows; all rows share one value
+    unless the threshold or the margin is a column) with its minimum and
+    maximum, where it comes from, the threshold column, the gross margin with
+    its minimum and maximum, the margin column and -- without a margin -- the
+    gross margin at which the threshold is the break-even point
+    (``implied_gross_margin``; empty when no margin in ``(0, 1]`` breaks even
+    at that threshold).
+  """
+  record = dict(record or {})
+  thr = np.asarray(threshold, dtype=float).reshape(-1)
+  thr = thr[np.isfinite(thr)]
+  out: Dict[str, Any] = {
+      "threshold_roi": float(np.median(thr)) if thr.size else None,
+      "threshold_roi_min": float(thr.min()) if thr.size else None,
+      "threshold_roi_max": float(thr.max()) if thr.size else None,
+      "threshold_roi_source": record.get("source", "opt_threshold_roi"),
+      "threshold_roi_column": record.get("threshold_roi_column"),
+      "threshold_roi_formula": record.get("formula"),
+      "gross_margin": None,
+      "gross_margin_min": None,
+      "gross_margin_max": None,
+      "gross_margin_column": record.get("gross_margin_column"),
+      "implied_gross_margin": None,
+  }
+  if gross_margin is not None:
+    m = np.asarray(gross_margin, dtype=float).reshape(-1)
+    m = m[np.isfinite(m)]
+    if m.size:
+      out["gross_margin"] = float(np.median(m))
+      out["gross_margin_min"] = float(m.min())
+      out["gross_margin_max"] = float(m.max())
+  elif thr.size:
+    implied = float(
+        margin_from_threshold(float(np.median(thr)), treatment_type)
+    )
+    if implied <= 1.0:
+      out["implied_gross_margin"] = implied
+  return out
 
 
 def _dimension_levels(
@@ -485,6 +846,12 @@ def yearly_summary_frame(
     opt_spend_col: str,
     kpi_col: str,
     opt_kpi_col: str,
+    treatment_col: Optional[str] = None,
+    opt_treatment_col: Optional[str] = None,
+    treatment_agg: Optional[str] = None,
+    weight_col: Optional[str] = None,
+    profit_col: Optional[str] = None,
+    opt_profit_col: Optional[str] = None,
 ) -> pd.DataFrame:
   """Builds the yearly before / after summary of an optimization.
 
@@ -505,10 +872,27 @@ def yearly_summary_frame(
     opt_spend_col: Optimized spend column.
     kpi_col: ``estimated_incremental_KPI_<treatment>``.
     opt_kpi_col: Optimized incremental KPI column.
+    treatment_col: Actual treatment column of a non-spend treatment (``None``:
+      no treatment rows).
+    opt_treatment_col: Optimized treatment column.
+    treatment_agg: How the treatment is aggregated
+      (:func:`treatment_aggregation`).
+    weight_col: The actual sales, the weights of the weighted mean.
+    profit_col: Incremental gross profit before the optimization (``None``: no
+      gross margin was given).
+    opt_profit_col: Incremental gross profit after the optimization.
 
   Returns:
     A frame with :data:`YEARLY_SUMMARY_COLUMNS`.
   """
+  with_treatment = bool(
+      treatment_agg
+      and treatment_col in df_work.columns
+      and opt_treatment_col in df_work.columns
+  )
+  with_profit = (
+      profit_col in df_work.columns and opt_profit_col in df_work.columns
+  )
 
   def _col(frame: pd.DataFrame, name: str) -> np.ndarray:
     if name not in frame.columns:
@@ -546,6 +930,30 @@ def yearly_summary_frame(
           "incremental_kpi_after": kpi_after,
           "roi_after": kpi_after / spend_after if spend_after else 0.0,
       })
+      if with_treatment:
+        weights = (
+            part[weight_col]
+            if weight_col and weight_col in part.columns
+            else None
+        )
+        rows[-1].update({
+            "treatment_aggregation": treatment_agg,
+            "treatment_before": _aggregate_treatment(
+                part[treatment_col], weights, treatment_agg
+            ),
+            "treatment_after": _aggregate_treatment(
+                part[opt_treatment_col], weights, treatment_agg
+            ),
+        })
+      if with_profit:
+        rows[-1].update({
+            "incremental_gross_profit_before": float(
+                _col(part, profit_col).sum()
+            ),
+            "incremental_gross_profit_after": float(
+                _col(part, opt_profit_col).sum()
+            ),
+        })
   return pd.DataFrame(rows, columns=list(YEARLY_SUMMARY_COLUMNS))
 
 
@@ -788,8 +1196,18 @@ def _plot_before_after_panels(
   plt.close(fig)
 
 
-def _threshold_text(threshold_roi: Optional[float]) -> str:
-  return f" (Threshold={threshold_roi})" if threshold_roi is not None else ""
+def _threshold_text(threshold_roi: Any) -> str:
+  if threshold_roi is None:
+    return ""
+  return f" (Threshold={_threshold_label(threshold_roi)})"
+
+
+# What the ROI threshold of the saturation-aware optimizer bounds, as the text
+# next to the threshold line of the ROI chart.
+_THRESHOLD_TYPE_TEXT = {
+    "average": "bounds the ROI of every unit",
+    "marginal": "bounds the marginal ROI of every unit",
+}
 
 
 def plot_spend_before_after(
@@ -911,9 +1329,10 @@ def plot_roi_before_after(
     opt_kpi_col: str,
     out_path: str,
     title_prefix: str,
-    threshold_roi: Optional[float] = None,
+    threshold_roi: Any = None,
     start_date: Any = None,
     end_date: Any = None,
+    threshold_roi_type: Optional[str] = None,
 ) -> None:
   """Writes ``<prefix>_timeseries_roi_before_after.png``.
 
@@ -933,9 +1352,13 @@ def plot_roi_before_after(
     opt_kpi_col: Incremental KPI under the optimized spend.
     out_path: Destination png path.
     title_prefix: ``Total`` / ``[<geo>]`` / ``[<item>]``.
-    threshold_roi: The ROI floor (reference line, title).
+    threshold_roi: The ROI floor (reference line, title).  A threshold that
+      differs by row (a gross margin column) has no reference line.
     start_date: Optional inclusive start of the optimization period.
     end_date: Optional inclusive end of the optimization period.
+    threshold_roi_type: ``"average"`` or ``"marginal"`` (the saturation-aware
+      optimizer; named next to the reference line), or ``None`` (the simple
+      optimizer, whose response is linear: the two coincide).
   """
   needed = (spend_col, opt_spend_col, kpi_col, opt_kpi_col)
   if any(col not in df_ts.columns for col in needed):
@@ -944,11 +1367,14 @@ def plot_roi_before_after(
   roi_after = _ratio(
       _numeric(df_ts[opt_kpi_col]), _numeric(df_ts[opt_spend_col])
   )
-  reference = (
-      (float(threshold_roi), f"ROI threshold = {threshold_roi}")
-      if threshold_roi is not None
-      else None
-  )
+  reference = None
+  threshold_value = _constant_threshold(threshold_roi)
+  if threshold_value is not None:
+    type_text = _THRESHOLD_TYPE_TEXT.get(threshold_roi_type)
+    label = f"ROI threshold = {_threshold_label(threshold_roi)}"
+    if type_text:
+      label += f" ({threshold_roi_type}: {type_text})"
+    reference = (threshold_value, label)
   _plot_before_after_panels(
       df_ts[date_col],
       roi_before,
@@ -972,6 +1398,60 @@ def plot_roi_before_after(
   )
 
 
+def plot_gross_profit_before_after(
+    df_ts: pd.DataFrame,
+    date_col: str,
+    profit_col: str,
+    opt_profit_col: str,
+    out_path: str,
+    title_prefix: str,
+    threshold_roi: Any = None,
+    start_date: Any = None,
+    end_date: Any = None,
+) -> None:
+  """Writes ``<prefix>_timeseries_incremental_gross_profit_before_after.png``.
+
+  Two line charts stacked vertically on an IDENTICAL vertical scale: the
+  incremental gross profit of the actual spend (red, top) and under the
+  optimized spend (blue, bottom) -- the layout and the colours of the
+  incremental effect chart, because both are results of the decision.  Only
+  written when a gross margin was given (:func:`incremental_gross_profit`).
+
+  Args:
+    df_ts: Date-aggregated frame of one dimension, sorted by date.
+    date_col: Date column.
+    profit_col: Incremental gross profit before the optimization.
+    opt_profit_col: Incremental gross profit after the optimization.
+    out_path: Destination png path.
+    title_prefix: ``Total`` / ``[<geo>]`` / ``[<item>]``.
+    threshold_roi: The ROI floor, annotated in the title when given.
+    start_date: Optional inclusive start of the optimization period.
+    end_date: Optional inclusive end of the optimization period.
+  """
+  if profit_col not in df_ts.columns or opt_profit_col not in df_ts.columns:
+    return
+  _plot_before_after_panels(
+      df_ts[date_col],
+      df_ts[profit_col],
+      df_ts[opt_profit_col],
+      out_path,
+      titles=(
+          f"{title_prefix} Incremental Gross Profit before optimization",
+          f"{title_prefix} Incremental Gross Profit after optimization"
+          f"{_threshold_text(threshold_roi)}",
+      ),
+      labels=(
+          "Incremental Gross Profit before optimization",
+          "Incremental Gross Profit after optimization",
+      ),
+      colors=(_BEFORE_COLOR, _AFTER_COLOR),
+      fills=(_BEFORE_FILL, _AFTER_FILL),
+      y_label="Incremental gross profit",
+      start_date=start_date,
+      end_date=end_date,
+  )
+
+
 def plot_before_after_charts(
     df_ts: pd.DataFrame,
     date_col: str,
@@ -982,17 +1462,22 @@ def plot_before_after_charts(
     kpi_col: str,
     opt_kpi_col: str,
     opt_dir: str,
-    threshold_roi: Optional[float] = None,
+    threshold_roi: Any = None,
     start_date: Any = None,
     end_date: Any = None,
+    threshold_roi_type: Optional[str] = None,
+    profit_col: Optional[str] = None,
+    opt_profit_col: Optional[str] = None,
 ) -> None:
-  """Writes the three before / after charts of one dimension.
+  """Writes the before / after charts of one dimension.
 
   Shared by both optimizers: ``<prefix>_timeseries_spend_before_after.png``,
-  ``<prefix>_timeseries_incremental_effect_before_after.png`` and
-  ``<prefix>_timeseries_roi_before_after.png`` (see the three ``plot_*``
-  functions above).  Charts whose columns are missing from ``df_ts`` are
-  skipped.
+  ``<prefix>_timeseries_incremental_effect_before_after.png``,
+  ``<prefix>_timeseries_roi_before_after.png`` and -- when the gross profit
+  columns are given --
+  ``<prefix>_timeseries_incremental_gross_profit_before_after.png`` (see the
+  ``plot_*`` functions above).  Charts whose columns are missing from
+  ``df_ts`` are skipped.
 
   Args:
     df_ts: Date-aggregated frame of one dimension, sorted by date.
@@ -1007,6 +1492,11 @@ def plot_before_after_charts(
     threshold_roi: The ROI floor.
     start_date: Optional inclusive start of the optimization period.
     end_date: Optional inclusive end of the optimization period.
+    threshold_roi_type: What the threshold bounds (saturation-aware optimizer
+      only; see :func:`plot_roi_before_after`).
+    profit_col: Incremental gross profit before the optimization, or ``None``.
+    opt_profit_col: Incremental gross profit after the optimization, or
+      ``None``.
   """
   common = dict(
       date_col=date_col,
@@ -1043,12 +1533,24 @@ def plot_before_after_charts(
       out_path=os.path.join(
           opt_dir, f"{prefix}_timeseries_roi_before_after.png"
       ),
+      threshold_roi_type=threshold_roi_type,
       **common,
   )
+  if profit_col and opt_profit_col:
+    plot_gross_profit_before_after(
+        df_ts,
+        profit_col=profit_col,
+        opt_profit_col=opt_profit_col,
+        out_path=os.path.join(
+            opt_dir,
+            f"{prefix}_timeseries_incremental_gross_profit_before_after.png",
+        ),
+        **common,
+    )
 
 
 # =============================================================================
-# Saturation-aware budget optimization (Phase 4), spend treatments only.
+# Saturation-aware budget optimization (Phase 4).
 # =============================================================================
 
 
@@ -1106,6 +1608,44 @@ REALLOCATE_WITHIN = ("all", "date")
 # Tolerance used to decide whether an allocation sits on its ROI cap.
 _CAP_TOL = 1e-9
 
+# The cost function of a treatment: how Phase 4 turns the treatment `T_t` of
+# a unit into the money `C_t(T_t)` that the budget and the ROI count.  The
+# orchestrator selects it from the treatment type and the cost column; there
+# is no setting for it.
+#   "treatment"       `spend`: the treatment is the money, C_t(T) = T.
+#   "fixed_unit_cost" C_t(T) = c_t T with the unit cost of the row,
+#                     c_t = actual cost / actual treatment.
+#   "sales_coupled"   a `price` / `percentage` discount on all sales of the
+#                     row: C_t(T) = S_t(T) g_t(T), with the sales
+#                     S_t(T) = S_t(0) + theta_t fbar(T) and g_t(T) = d / (1 -
+#                     d), d = T / scale_t (scale_t = 1 for a rate, the
+#                     benchmark price for a price gap).
+COST_TREATMENT = "treatment"
+COST_FIXED_UNIT = "fixed_unit_cost"
+COST_SALES_COUPLED = "sales_coupled"
+COST_FUNCTIONS = (COST_TREATMENT, COST_FIXED_UNIT, COST_SALES_COUPLED)
+
+# The largest share `d` of the reference price that the sales-coupled
+# allocator lets a discount reach (`d / (1 - d)` has a pole at 1).  Input
+# rates are already below 1 (the pipeline rejects a `percentage` of 1 or more
+# and a price that is not positive); the bound is needed for a `price`
+# treatment whose benchmark differs by row inside a geo x item cell, where the
+# support cap (the largest gap of the cell) can exceed the benchmark of another
+# row of the cell.
+MAX_DISCOUNT_SHARE = 0.999
+
+# Relative tolerance of the check that a `percentage` cost column equals
+# `sales * d / (1 - d)` on a row (rounding of the arithmetic only).
+COST_FORMULA_TOLERANCE = 1e-6
+
+# A treatment at or below this share of the support cap of its unit is no
+# treatment: next to 0 a treatment is numerical noise (the `power` family
+# gives every unit with a positive effect a positive treatment, which can be
+# as small as 1e-30).  The sales-coupled allocator sets such a treatment to 0
+# (see `_largest_at_or_above`), and `marginal_roi_at_optimum` does not count
+# its unit as funded (see `_allocation_result`).
+_ZERO_SHARE = 1e-9
+
 
 @dataclasses.dataclass
 class SaturationAllocation:
@@ -1118,10 +1658,13 @@ class SaturationAllocation:
       ``roi_target``.
     budget_k_prime: ``K'`` actually handed to the solver (``K`` or ``K_+``); NaN
       under ``roi_target``.
-    k_out: ``K_out = sum_t T_t*``.
+    allocated_cost: ``sum_t T_t*``, the total the allocation spends.
     unspent_budget: ``K - sum_t T_t*``; NaN under ``roi_target``.
-    marginal_roi_at_optimum: ``mu*`` of the KKT solve; NaN under ``roi_target``
-      (and 0 when every unit sits at its cap).
+    marginal_roi_at_optimum: The smallest marginal ROI among the funded units
+      of the allocation, i.e. the return of the last unit of cost on the unit
+      where that return is lowest; NaN under ``roi_target`` and when no unit
+      is funded.  A unit is funded when its treatment is above one billionth
+      (``_ZERO_SHARE``) of its support cap.
     t_bar: The support caps ``T_bar_t``.
     t_roi_cap: The ROI caps ``T_t^r`` of ``threshold_roi_type`` (``inf`` where
       the threshold does not bind).
@@ -1132,6 +1675,10 @@ class SaturationAllocation:
       ``theta_t > 0``).
     threshold_roi_type: ``"average"`` or ``"marginal"``: the quantity that the
       ROI threshold bounds (see :func:`allocate_saturation_budget`).
+    cost: The money ``C_t(T_t*)`` the allocation costs per unit; ``None`` when
+      the treatment is the money (then it equals ``allocation``).  With a cost
+      function, ``budget_k``, ``budget_k_prime``, ``allocated_cost`` and
+      ``unspent_budget`` are in money as well.
     n_units: Number of allocation units.
     n_units_excluded_negative_roi: Number of units in ``Z_0`` (``theta_t <=
       0``), i.e. the count of ``negative_roi``.
@@ -1145,7 +1692,7 @@ class SaturationAllocation:
   budget_mode: str
   budget_k: float
   budget_k_prime: float
-  k_out: float
+  allocated_cost: float
   unspent_budget: float
   marginal_roi_at_optimum: float
   t_bar: np.ndarray
@@ -1157,6 +1704,7 @@ class SaturationAllocation:
       default_factory=lambda: np.zeros(0, dtype=bool)
   )
   threshold_roi_type: str = "average"
+  cost: Optional[np.ndarray] = None
 
   @property
   def n_units(self) -> int:
@@ -1175,75 +1723,23 @@ class SaturationAllocation:
     return int(np.count_nonzero(self.capped_by_support))
 
 
-def allocate_saturation_budget(
-    family: str,
-    alpha: Union[float, np.ndarray],
-    theta: np.ndarray,
-    t_actual: np.ndarray,
-    t_bar: Union[float, np.ndarray],
-    threshold_roi: float = 1.0,
-    t_ref: Optional[Union[float, np.ndarray]] = None,
-    budget_mode: str = "fixed",
-    budget_increment: float = 0.0,
-    budget_reallocate: bool = True,
-    threshold_roi_type: str = "average",
-) -> SaturationAllocation:
-  """The saturation-aware KKT allocation (array level).
-
-  Notation: ``t`` = allocation unit, ``theta_t`` = CATE of
-  the unit (units of ``fbar``), ``T_bar_t`` = support cap (by default the
-  maximum actual treatment within the unit's geo x item cell; with
-  ``optimization.cap_quantile = q < 1`` the ``q``-quantile of the positive
-  actual treatment of the cell floored at the unit's own actual treatment, see
-  :func:`optimize_saturation`), ``r`` = ROI threshold, ``T_t^r`` = ROI cap,
-  ``T_bar_t^eff = min(T_bar_t, T_t^r)``, ``Z_0 = {t : theta_t <= 0}``,
-  ``K = (1 + b) sum_t T_t^actual`` (all units),
-  ``K_+ = (1 + b) sum_{t not in Z_0} T_t^actual``.
-
-  ``threshold_roi_type`` names the quantity of a unit that must stay ``>= r``;
-  the ROI cap ``T_t^r`` is the largest spend at which it does:
-
-  * ``"average"`` (default): the ROI of the unit, ``theta_t fbar(T) / T``
-    (:func:`saturation.roi_cap`).
-  * ``"marginal"``: the ROI of the last unit of spend, ``theta_t fbar'(T)``
-    (:func:`saturation.marginal_roi_cap`).  ``T_t^r`` then maximizes
-    ``theta_t fbar(T) - r T``, so ``roi_target`` maximizes ``sum_t (theta_t
-    fbar(T_t) - r T_t)`` on ``0 <= T_t <= T_bar_t`` and ``fixed`` with
-    ``budget_reallocate = True`` maximizes it within the budget ``K``.  This
-    cap is never above the ``"average"`` one, so the ROI of every funded unit
-    is ``>= r`` under both types.
-
-  The budget modes use ``T_t^r`` in the same way under both types:
-
-  * ``budget_mode = "fixed"``, ``budget_reallocate = True`` (default):
-    ``K' = K``; one KKT solve with caps ``T_bar_t^eff``.
-  * ``budget_mode = "fixed"``, ``budget_reallocate = False``:
-    ``K' = K_+``; one KKT solve with caps ``T_bar_t`` giving ``T^(1)``, then
-    ``T_t* = min(T_t^(1), T_t^r)`` -- the cut is NOT redistributed.
-  * ``budget_mode = "roi_target"``: ``T_t* = T_bar_t^eff`` for ``theta_t >
-    0`` and ``0`` otherwise; no budget, no bisection.
-
-  In every mode ``sum_t T_t* <= K`` (fixed) and ``T_t* <= T_bar_t`` hold.
+def _check_allocation_settings(
+    budget_mode: str, threshold_roi_type: str, threshold_roi: Any
+) -> Tuple[str, str, np.ndarray]:
+  """Validates the settings shared by the two allocators.
 
   Args:
-    family: One of ``saturation.SUPPORTED_FAMILIES``.
-    alpha: ``alpha_hat`` (scalar or one value per unit, raw-scale).
-    theta: ``theta_hat_t`` per unit.
-    t_actual: Actual treatment per unit.
-    t_bar: Support cap ``T_bar_t`` (scalar or per unit).
-    threshold_roi: ``r = opt_threshold_roi >= 0`` (default: 1.0).
-    t_ref: ``T_ref`` (scalar or per unit), or ``None`` for the raw ``f``.
     budget_mode: ``"fixed"`` | ``"roi_target"``.
-    budget_increment: ``b >= -1`` (fixed only).
-    budget_reallocate: See above (fixed only; default: ``True``).
-    threshold_roi_type: ``"average"`` (default) | ``"marginal"``; see above.
+    threshold_roi_type: ``"average"`` | ``"marginal"``.
+    threshold_roi: ``r`` (scalar, or one value per unit).
 
   Returns:
-    The :class:`SaturationAllocation`.
+    ``(budget_mode, threshold_roi_type, threshold_roi)``, the two strings
+    normalized and the threshold as a float array (0-d for a scalar).
 
   Raises:
     ValueError: On an unknown ``budget_mode`` or ``threshold_roi_type``, a
-      negative threshold, or ``roi_target`` with ``threshold_roi = 0``.
+      negative threshold, or ``roi_target`` with a threshold of 0.
   """
   mode = str(budget_mode or "fixed").strip().lower()
   if mode not in BUDGET_MODES:
@@ -1257,61 +1753,55 @@ def allocate_saturation_budget(
         f"threshold_roi_type must be one of {list(THRESHOLD_ROI_TYPES)} (got"
         f" '{threshold_roi_type}')."
     )
-  r = float(threshold_roi)
-  if r < 0.0:
+  r = np.asarray(threshold_roi, dtype=float)
+  if np.any(r < 0.0):
     raise ValueError(f"opt_threshold_roi must be >= 0 (got {threshold_roi}).")
-  if mode == "roi_target" and r == 0.0:
+  if mode == "roi_target" and np.any(r == 0.0):
     raise ValueError(
         "budget_mode='roi_target' requires opt_threshold_roi > 0 (with r = 0"
         " the ROI cap never binds and every unit with theta_t > 0 would simply"
         " sit at its support cap T_bar_t)."
     )
-  theta = np.nan_to_num(np.asarray(theta, dtype=float), nan=0.0)
-  t_actual = np.nan_to_num(np.asarray(t_actual, dtype=float), nan=0.0)
-  t_bar_arr = np.broadcast_to(
-      np.asarray(t_bar, dtype=float), theta.shape
-  ).astype(float, copy=True)
-  t_bar_arr = np.where(np.isfinite(t_bar_arr), np.maximum(t_bar_arr, 0.0), 0.0)
-  negative = theta <= 0.0
+  return mode, roi_type, r
 
-  # The ROI cap T_t^r of the threshold type and the effective cap.
-  cap_fn = (
-      saturation.marginal_roi_cap
-      if roi_type == "marginal"
-      else saturation.roi_cap
-  )
-  t_roi = cap_fn(family, alpha, theta, r, t_ref=t_ref, t_upper=t_bar_arr)
-  t_roi = np.where(negative, 0.0, t_roi)
-  t_bar_eff = np.minimum(t_bar_arr, t_roi)
 
-  if mode == "roi_target":
-    allocation = np.where(negative, 0.0, t_bar_eff)
-    allocation = np.where(np.isfinite(allocation), allocation, 0.0)
-    budget_k = budget_k_prime = unspent = mu_star = float("nan")
-  else:
-    budget_k = compute_budget(t_actual, budget_increment)
-    if budget_reallocate:
-      budget_k_prime = budget_k
-      solution = saturation.solve_budget_allocation(
-          family, alpha, theta, budget_k_prime, t_bar_eff, t_ref=t_ref
-      )
-      allocation = solution.allocation
-    else:
-      budget_k_prime = compute_budget(t_actual[~negative], budget_increment)
-      solution = saturation.solve_budget_allocation(
-          family, alpha, theta, budget_k_prime, t_bar_arr, t_ref=t_ref
-      )
-      # Cut only, no redistribution.
-      allocation = np.minimum(solution.allocation, t_roi)
-    mu_star = float(solution.mu)
-    allocation = np.where(negative, 0.0, allocation)
-    # Never exceed the caps or the budget (numerical safety only).
-    allocation = np.minimum(allocation, t_bar_arr)
-    total = float(allocation.sum())
-    if total > budget_k and total > 0.0:
-      allocation = allocation * (budget_k / total)
-    unspent = budget_k - float(allocation.sum())
-  k_out = float(allocation.sum())
+def _allocation_result(
+    allocation: np.ndarray,
+    mode: str,
+    roi_type: str,
+    budget_k: float,
+    budget_k_prime: float,
+    allocated_cost: float,
+    unspent: float,
+    marginal_roi: Optional[np.ndarray],
+    t_bar: np.ndarray,
+    t_roi: np.ndarray,
+    t_bar_eff: np.ndarray,
+    negative: np.ndarray,
+    cost: Optional[np.ndarray] = None,
+) -> SaturationAllocation:
+  """Builds the :class:`SaturationAllocation` of an allocation.
+
+  Args:
+    allocation: ``T_t*`` per unit.
+    mode: ``"fixed"`` | ``"roi_target"``.
+    roi_type: ``"average"`` | ``"marginal"``.
+    budget_k: ``K`` (NaN under ``roi_target``).
+    budget_k_prime: ``K'`` (NaN under ``roi_target``).
+    allocated_cost: The money the allocation costs.
+    unspent: ``K`` minus ``allocated_cost`` (NaN under ``roi_target``).
+    marginal_roi: The marginal ROI of every unit at ``allocation`` under
+      ``fixed``; ``None`` under ``roi_target``.
+    t_bar: The support caps ``T_bar_t``.
+    t_roi: The ROI caps ``T_t^r`` (``inf`` where the threshold does not bind).
+    t_bar_eff: ``min(T_bar_t, T_t^r)``.
+    negative: ``Z_0 = {t : theta_t <= 0}``.
+    cost: ``C_t(T_t*)`` per unit, or ``None`` when the treatment is the money.
+
+  Returns:
+    The :class:`SaturationAllocation`, with the units at their caps marked and
+    ``marginal_roi_at_optimum`` read from ``marginal_roi``.
+  """
   # `t_roi = inf` marks a unit the threshold does not bind.  Such a unit is
   # never capped by the ROI; 0 stands in for its cap so that the comparison
   # does not evaluate `inf - inf`.
@@ -1324,24 +1814,605 @@ def allocate_saturation_budget(
   )
   at_support = (
       (~negative)
-      & (t_bar_arr > 0.0)
-      & (allocation >= t_bar_arr - _CAP_TOL * np.maximum(t_bar_arr, 1.0))
+      & (t_bar > 0.0)
+      & (allocation >= t_bar - _CAP_TOL * np.maximum(t_bar, 1.0))
   )
+  # The marginal ROI at the optimum is read from the allocation itself, over
+  # the funded units.  A treatment at or below _ZERO_SHARE of the support cap
+  # is no treatment; its marginal ROI must not be read (the derivative of the
+  # `power` family is evaluated at max(T, 1e-12)).
+  funded = (~negative) & (allocation > _ZERO_SHARE * t_bar)
+  marginal_roi_at_optimum = float("nan")
+  if marginal_roi is not None and np.any(funded):
+    marginal_roi_at_optimum = float(np.min(marginal_roi[funded]))
   return SaturationAllocation(
       allocation=allocation,
       budget_mode=mode,
       budget_k=float(budget_k),
       budget_k_prime=float(budget_k_prime),
-      k_out=k_out,
+      allocated_cost=float(allocated_cost),
       unspent_budget=float(unspent),
-      marginal_roi_at_optimum=float(mu_star),
-      t_bar=t_bar_arr,
+      marginal_roi_at_optimum=marginal_roi_at_optimum,
+      t_bar=t_bar,
       t_roi_cap=t_roi,
       t_bar_eff=t_bar_eff,
       negative_roi=negative,
       capped_by_roi=capped,
       capped_by_support=at_support,
       threshold_roi_type=roi_type,
+      cost=cost,
+  )
+
+
+def _gross_profit_target(
+    threshold: np.ndarray,
+    roi_type: str,
+    treatment_type: str,
+    shape: Tuple[int, ...],
+) -> Tuple[Optional[np.ndarray], Optional[np.ndarray]]:
+  """The marginal ROI that ``"marginal"`` gives every unit under a budget.
+
+  Under ``threshold_roi_type = "marginal"`` the threshold ``r_t`` of a unit is
+  the break-even ROI of its last unit of cost: with the gross margin ``m_t``
+  of :func:`margin_from_threshold` the incremental gross profit of the unit is
+  ``m_t (incremental outcome - r_t cost)``.  The budget that maximizes the sum
+  of these profits gives unit ``t`` the marginal ROI ``r_t + nu / m_t``, with
+  one ``nu >= 0`` for all units (its KKT condition), for every treatment type.
+  With one threshold for all units that is one value -- the common marginal
+  ROI which the solvers find anyway -- and no target is needed.
+
+  Args:
+    threshold: ``r_t`` (0-d, or one value per unit).
+    roi_type: ``"average"`` | ``"marginal"``.
+    treatment_type: The treatment type (it names the formula of the margin).
+    shape: The shape of the per-unit arrays.
+
+  Returns:
+    ``(roi_offset, roi_weight) = (r_t, 1 / m_t)`` per unit, as
+    :func:`saturation.solve_budget_allocation` takes them, or ``(None, None)``
+    when the funded units share one marginal ROI (``"average"``, or one
+    threshold for all units).
+
+  Raises:
+    ValueError: If the thresholds differ by unit and one of them is 0.
+  """
+  if roi_type != "marginal":
+    return None, None
+  offset = np.broadcast_to(np.asarray(threshold, dtype=float), shape)
+  if offset.size == 0 or np.ptp(offset) == 0.0:
+    return None, None
+  if np.any(offset <= 0.0):
+    raise ValueError(
+        "threshold_roi_type='marginal' with budget_mode='fixed' needs a"
+        " threshold > 0 on every unit when the thresholds differ by unit: a"
+        " threshold of 0 has no break-even gross margin."
+    )
+  return offset, 1.0 / margin_from_threshold(offset, treatment_type)
+
+
+def allocate_saturation_budget(
+    family: str,
+    alpha: Union[float, np.ndarray],
+    theta: np.ndarray,
+    t_actual: np.ndarray,
+    t_bar: Union[float, np.ndarray],
+    threshold_roi: Union[float, np.ndarray] = 1.0,
+    t_ref: Optional[Union[float, np.ndarray]] = None,
+    budget_mode: str = "fixed",
+    budget_increment: float = 0.0,
+    budget_reallocate: bool = True,
+    threshold_roi_type: str = "average",
+    unit_cost: Optional[Union[float, np.ndarray]] = None,
+    treatment_type: str = "spend",
+) -> SaturationAllocation:
+  """The saturation-aware KKT allocation (array level).
+
+  Notation: ``t`` = allocation unit, ``theta_t`` = CATE of
+  the unit (units of ``fbar``), ``T_bar_t`` = support cap (by default the
+  maximum actual treatment within the unit's geo x item cell; with
+  ``optimization.cap_quantile = q < 1`` the ``q``-quantile of the positive
+  actual treatment of the cell floored at the unit's own actual treatment, see
+  :func:`optimize_saturation`), ``r`` = ROI threshold, ``T_t^r`` = ROI cap,
+  ``T_bar_t^eff = min(T_bar_t, T_t^r)``, ``Z_0 = {t : theta_t <= 0}``,
+  ``K = (1 + b) sum_t T_t^actual`` (all units),
+  ``K_+ = (1 + b) sum_{t not in Z_0} T_t^actual``.
+
+  ``threshold_roi_type`` names the quantity of a unit that must stay ``>= r``
+  (``r`` = the threshold of the unit: one number for all units, or one value
+  ``r_t`` per unit); the ROI cap ``T_t^r`` is the largest spend at which it
+  does:
+
+  * ``"average"`` (default): the ROI of the unit, ``theta_t fbar(T) / T``
+    (:func:`saturation.roi_cap`).
+  * ``"marginal"``: the ROI of the last unit of spend, ``theta_t fbar'(T)``
+    (:func:`saturation.marginal_roi_cap`).  ``T_t^r`` then maximizes
+    ``theta_t fbar(T) - r_t T``.  With the gross margin ``m_t`` at which
+    ``r_t`` is the break-even ROI (:func:`margin_from_threshold`) this is the
+    incremental gross profit of the unit divided by ``m_t``, so ``roi_target``
+    maximizes the incremental gross profit ``sum_t m_t (theta_t fbar(T_t) -
+    r_t T_t)`` on ``0 <= T_t <= T_bar_t`` and ``fixed`` maximizes it within
+    the budget.  This cap is never above the ``"average"`` one, so the ROI of
+    every funded unit is ``>= r`` under both types.
+
+  The budget modes:
+
+  * ``budget_mode = "fixed"``: one KKT solve within the budget ``K' = K``
+    (``budget_reallocate = True``, the default) or ``K' = K_+``
+    (``budget_reallocate = False``).
+
+    * ``"average"``: the funded units below their caps share one marginal ROI
+      ``mu`` (the largest incremental outcome within the budget).  The caps
+      are ``T_bar_t^eff``; with ``budget_reallocate = False`` they are
+      ``T_bar_t``, giving ``T^(1)``, and then ``T_t* = min(T_t^(1), T_t^r)``
+      -- the cut is NOT redistributed.
+    * ``"marginal"``: unit ``t`` gets the marginal ROI ``r_t + nu / m_t`` with
+      one ``nu >= 0`` for all units (:func:`_gross_profit_target`); with one
+      threshold for all units that is one common ``mu``.  Every funded unit
+      keeps a marginal ROI ``>= r_t``, so nothing is cut afterwards.
+  * ``budget_mode = "roi_target"``: ``T_t* = T_bar_t^eff`` for ``theta_t >
+    0`` and ``0`` otherwise; no budget, no bisection.
+
+  In every mode ``sum_t T_t* <= K`` (fixed) and ``T_t* <= T_bar_t`` hold.
+
+  With ``unit_cost`` (the cost function ``"fixed_unit_cost"``: the treatment
+  of unit ``t`` costs ``C_t(T) = c_t T``) the ROI of a unit is ``theta_t
+  fbar(T) / (c_t T)``, its marginal ROI ``theta_t fbar'(T) / c_t``, and the
+  budget counts money: ``K = (1 + b) sum_t c_t T_t^actual`` and ``sum_t c_t
+  T_t* <= K``.  Everything above then holds with ``theta_t / c_t`` in the
+  place of ``theta_t``; the allocation stays in units of the treatment.
+
+  Args:
+    family: One of ``saturation.SUPPORTED_FAMILIES``.
+    alpha: ``alpha_hat`` (scalar or one value per unit, raw-scale).
+    theta: ``theta_hat_t`` per unit.
+    t_actual: Actual treatment per unit.
+    t_bar: Support cap ``T_bar_t`` (scalar or per unit).
+    threshold_roi: ``r = opt_threshold_roi >= 0`` (default: 1.0): one number,
+      or one value per unit (a threshold column, or the thresholds of a gross
+      margin column; the cap of a unit then uses its own ``r_t``).
+    t_ref: ``T_ref`` (scalar or per unit), or ``None`` for the raw ``f``.
+    budget_mode: ``"fixed"`` | ``"roi_target"``.
+    budget_increment: ``b >= -1`` (fixed only).
+    budget_reallocate: See above (fixed only; default: ``True``).
+    threshold_roi_type: ``"average"`` (default) | ``"marginal"``; see above.
+    unit_cost: ``c_t > 0`` per unit (scalar allowed), or ``None`` when the
+      treatment is the money.
+    treatment_type: The treatment type.  It names the gross margin that a
+      threshold stands for (:func:`margin_from_threshold`), which ``fixed``
+      needs under ``"marginal"`` when the thresholds differ by unit.
+
+  Returns:
+    The :class:`SaturationAllocation`.
+
+  Raises:
+    ValueError: On an unknown ``budget_mode`` or ``threshold_roi_type``, a
+      negative threshold, ``roi_target`` with ``threshold_roi = 0``, a
+      ``unit_cost`` that is not finite and positive, or ``fixed`` under
+      ``"marginal"`` with thresholds that differ by unit and include 0.
+  """
+  mode, roi_type, r_arr = _check_allocation_settings(
+      budget_mode, threshold_roi_type, threshold_roi
+  )
+  theta = np.nan_to_num(np.asarray(theta, dtype=float), nan=0.0)
+  t_actual = np.nan_to_num(np.asarray(t_actual, dtype=float), nan=0.0)
+  t_bar_arr = np.broadcast_to(
+      np.asarray(t_bar, dtype=float), theta.shape
+  ).astype(float, copy=True)
+  t_bar_arr = np.where(np.isfinite(t_bar_arr), np.maximum(t_bar_arr, 0.0), 0.0)
+  negative = theta <= 0.0
+  if unit_cost is None:
+    cost_unit = None
+    theta_per_cost = theta
+  else:
+    cost_unit = saturation.positive_unit_cost(unit_cost, theta.shape)
+    theta_per_cost = theta / cost_unit
+
+  def _money(values: np.ndarray) -> np.ndarray:
+    return values if cost_unit is None else cost_unit * values
+
+  # The ROI cap T_t^r of the threshold type and the effective cap.
+  cap_fn = (
+      saturation.marginal_roi_cap
+      if roi_type == "marginal"
+      else saturation.roi_cap
+  )
+  if r_arr.ndim == 0:
+    t_roi = cap_fn(
+        family, alpha, theta_per_cost, float(r_arr), t_ref=t_ref,
+        t_upper=t_bar_arr,
+    )
+  else:
+    # A threshold per unit: `ROI_t >= r_t` is `ROI_t / r_t >= 1`, and the ROI
+    # is proportional to theta_t.
+    r_rows = np.broadcast_to(r_arr, theta.shape).astype(float)
+    binding = r_rows > 0.0
+    t_roi = cap_fn(
+        family, alpha, theta_per_cost / np.where(binding, r_rows, 1.0), 1.0,
+        t_ref=t_ref, t_upper=t_bar_arr,
+    )
+    t_roi = np.where(binding, t_roi, np.inf)
+  t_roi = np.where(negative, 0.0, t_roi)
+  t_bar_eff = np.minimum(t_bar_arr, t_roi)
+
+  marginal_roi = None
+  if mode == "roi_target":
+    allocation = np.where(negative, 0.0, t_bar_eff)
+    allocation = np.where(np.isfinite(allocation), allocation, 0.0)
+    budget_k = budget_k_prime = unspent = float("nan")
+  else:
+    budget_k = compute_budget(_money(t_actual), budget_increment)
+    budget_k_prime = (
+        budget_k
+        if budget_reallocate
+        else compute_budget(_money(t_actual)[~negative], budget_increment)
+    )
+    if budget_reallocate or roi_type == "marginal":
+      # One KKT solve.  Under "marginal" every funded unit keeps a marginal
+      # ROI at or above its threshold, so nothing is left to cut afterwards:
+      # budget_reallocate only decides the budget (K or K_+).
+      roi_offset, roi_weight = _gross_profit_target(
+          r_arr, roi_type, treatment_type, theta.shape
+      )
+      allocation = saturation.solve_budget_allocation(
+          family, alpha, theta, budget_k_prime, t_bar_eff, t_ref=t_ref,
+          unit_cost=cost_unit, roi_offset=roi_offset, roi_weight=roi_weight,
+      ).allocation
+    else:
+      # "average" without reallocation: allocate without the thresholds, then
+      # cut every unit to its ROI cap.  The cut is not redistributed.
+      allocation = np.minimum(
+          saturation.solve_budget_allocation(
+              family, alpha, theta, budget_k_prime, t_bar_arr, t_ref=t_ref,
+              unit_cost=cost_unit,
+          ).allocation,
+          t_roi,
+      )
+    allocation = np.where(negative, 0.0, allocation)
+    # Never exceed the caps or the budget (numerical safety only).
+    allocation = np.minimum(allocation, t_bar_arr)
+    total = float(_money(allocation).sum())
+    if total > budget_k and total > 0.0:
+      allocation = allocation * (budget_k / total)
+    unspent = budget_k - float(_money(allocation).sum())
+    marginal_roi = theta_per_cost * saturation.normalized_derivative(
+        allocation, family, alpha, t_ref
+    )
+  allocated_cost = float(_money(allocation).sum())
+  return _allocation_result(
+      allocation, mode, roi_type, budget_k, budget_k_prime, allocated_cost,
+      unspent, marginal_roi, t_bar_arr, t_roi, t_bar_eff, negative,
+      cost=None if cost_unit is None else cost_unit * allocation,
+  )
+
+
+@dataclasses.dataclass
+class _SalesCoupledCost:
+  """The sales-coupled cost of a ``price`` / ``percentage`` treatment.
+
+  The cost of a discount on all sales of a unit is the discount per unit of
+  sales times the sales: ``C_t(T) = S_t(T) g_t(T)``, with the net sales
+  ``S_t(T) = S_t(0) + theta_t fbar(T)`` under the treatment ``T`` and ``g_t(T)
+  = d / (1 - d)``, ``d = T / scale_t`` (the share of the reference price that
+  is given away; ``scale_t = 1`` for a rate, the benchmark price for a price
+  gap).  With ``S_t(0) >= 0`` and ``theta_t > 0`` both the ROI ``theta_t
+  fbar(T) / C_t(T)`` and the marginal ROI ``theta_t fbar'(T) / C_t'(T)`` fall
+  as ``T`` grows, so the incremental outcome is concave in the cost and the
+  KKT point of the allocation is its global maximizer.
+
+  Attributes:
+    family: The saturation family.
+    alpha: ``alpha_t`` per unit (raw treatment units).
+    theta: ``theta_t > 0`` per unit.
+    t_ref: ``T_ref`` per unit (raw treatment units).
+    base_sales: ``S_t(0) >= 0`` per unit.
+    scale: ``scale_t > 0`` per unit.
+  """
+
+  family: str
+  alpha: np.ndarray
+  theta: np.ndarray
+  t_ref: np.ndarray
+  base_sales: np.ndarray
+  scale: np.ndarray
+
+  def __post_init__(self):
+    # kappa = f(T_ref; alpha): fbar = f / kappa.
+    self._kappa = saturation.apply_saturation(
+        self.t_ref, self.family, self.alpha
+    )
+
+  def response(self, t_values: np.ndarray) -> np.ndarray:
+    """``theta_t fbar(T)``, the incremental outcome."""
+    return (
+        self.theta
+        * saturation.apply_saturation(t_values, self.family, self.alpha)
+        / self._kappa
+    )
+
+  def _response_slope(self, t_values: np.ndarray) -> np.ndarray:
+    return (
+        self.theta
+        * saturation.saturation_derivative(t_values, self.family, self.alpha)
+        / self._kappa
+    )
+
+  def _share(self, t_values: np.ndarray) -> np.ndarray:
+    return np.clip(t_values / self.scale, 0.0, MAX_DISCOUNT_SHARE)
+
+  def cost(self, t_values: np.ndarray) -> np.ndarray:
+    """``C_t(T)``."""
+    share = self._share(t_values)
+    return (self.base_sales + self.response(t_values)) * share / (1.0 - share)
+
+  def roi(self, t_values: np.ndarray) -> np.ndarray:
+    """``theta_t fbar(T) / C_t(T)`` (``inf`` where the cost is 0)."""
+    resp = self.response(t_values)
+    share = self._share(t_values)
+    cost = (self.base_sales + resp) * share / (1.0 - share)
+    with np.errstate(divide="ignore", invalid="ignore"):
+      return np.where(cost > 0.0, resp / cost, np.inf)
+
+  def marginal_roi(self, t_values: np.ndarray) -> np.ndarray:
+    """``theta_t fbar'(T) / C_t'(T)`` (``inf`` where ``C_t'(T)`` is 0)."""
+    resp = self.response(t_values)
+    slope = self._response_slope(t_values)
+    share = self._share(t_values)
+    g = share / (1.0 - share)
+    dg = 1.0 / (self.scale * (1.0 - share) ** 2)
+    d_cost = slope * g + (self.base_sales + resp) * dg
+    with np.errstate(divide="ignore", invalid="ignore"):
+      return np.where(d_cost > 0.0, slope / d_cost, np.inf)
+
+
+def _largest_at_or_above(
+    fn: Any, level: Union[float, np.ndarray], upper: np.ndarray
+) -> Tuple[np.ndarray, np.ndarray]:
+  """The largest ``T`` in ``[0, upper]`` with ``fn(T) >= level``, per unit.
+
+  ``fn`` falls as ``T`` grows (per unit), so the set where it is ``>= level``
+  is an interval that starts at 0; its end is found by bisection.  The
+  bisection stops by the rule every Phase 4 search uses
+  (``saturation.BISECTION_TOL``, ``saturation.MAX_BISECTION_STEPS``).
+
+  Args:
+    fn: Maps an array of ``T`` (one per unit) to the values of the units.
+    level: The level (scalar or one value per unit).
+    upper: The right end of the search interval of every unit.
+
+  Returns:
+    ``(point, binds)``: ``point`` is the end of the interval (``upper`` where
+    the whole interval qualifies, ``0`` where no ``T > 0`` does) and ``binds``
+    is False exactly where the whole interval qualifies.
+  """
+  upper = np.asarray(upper, dtype=float)
+  whole = fn(upper) >= level
+  lo = np.zeros_like(upper)
+  hi = upper.copy()
+  for _ in range(saturation.MAX_BISECTION_STEPS):
+    mid = 0.5 * (lo + hi)
+    above = fn(mid) >= level
+    lo = np.where(above, mid, lo)
+    hi = np.where(above, hi, mid)
+    if np.all(hi - lo <= saturation.BISECTION_TOL * np.maximum(hi, 1.0)):
+      break
+  point = np.where(whole, upper, lo)
+  # Next to T = 0 the last digits of fbar(T) are rounding noise, so a unit
+  # that qualifies nowhere can end the bisection at a T that is a tiny share
+  # of its interval.  An end at or below _ZERO_SHARE of the interval is no
+  # treatment: it is set to exactly 0.
+  point = np.where(point <= _ZERO_SHARE * upper, 0.0, point)
+  return point, ~whole
+
+
+def allocate_sales_coupled_budget(
+    family: str,
+    alpha: Union[float, np.ndarray],
+    theta: np.ndarray,
+    t_bar: Union[float, np.ndarray],
+    base_sales: np.ndarray,
+    scale: Union[float, np.ndarray],
+    cost_actual: np.ndarray,
+    t_ref: Union[float, np.ndarray],
+    threshold_roi: Union[float, np.ndarray] = 1.0,
+    budget_mode: str = "fixed",
+    budget_increment: float = 0.0,
+    budget_reallocate: bool = True,
+    threshold_roi_type: str = "average",
+    treatment_type: str = "percentage",
+) -> SaturationAllocation:
+  """The saturation-aware allocation under the sales-coupled cost.
+
+  The counterpart of :func:`allocate_saturation_budget` for the cost function
+  ``"sales_coupled"`` (:class:`_SalesCoupledCost`): the same notation, budget
+  modes and threshold types, with the cost ``C_t(T)`` in the place of ``T``:
+
+  * the ROI of a unit is ``theta_t fbar(T) / C_t(T)`` and its marginal ROI
+    ``theta_t fbar'(T) / C_t'(T)``; the ROI cap ``T_t^r`` is the largest
+    ``T <= T_bar_t`` at which the quantity named by ``threshold_roi_type`` is
+    ``>= r``;
+  * the budget counts money: ``K = (1 + b) sum_t C_t^actual`` and ``sum_t
+    C_t(T_t*) <= K``.  Under ``fixed`` the KKT condition names the marginal
+    ROI of every funded unit below its cap: one common ``mu`` under
+    ``"average"`` and ``r_t + nu / m_t`` under ``"marginal"``, as in
+    :func:`allocate_saturation_budget`.  ``T_t*`` is the largest ``T`` up to
+    the cap of the unit with a marginal ROI at or above that level, and the
+    multiplier (``mu`` or ``nu``) is found by bisection on ``sum_t C_t(T_t*)
+    = K'``.
+
+  ``C_t`` has no closed-form inverse, so the caps and ``T_t*`` are found by
+  bisection on ``T`` over ``[0, cap_t]`` (vectorized over the units).  Every
+  search stops by the rule shared with :func:`allocate_saturation_budget`
+  (``saturation.BISECTION_TOL``, ``saturation.BUDGET_TOL``,
+  ``saturation.MAX_BISECTION_STEPS``).  The support cap is also kept below
+  ``MAX_DISCOUNT_SHARE * scale_t``.
+
+  Args:
+    family: One of ``saturation.SUPPORTED_FAMILIES``.
+    alpha: ``alpha_hat`` (scalar or one value per unit, raw-scale).
+    theta: ``theta_hat_t`` per unit.
+    t_bar: Support cap ``T_bar_t`` (scalar or per unit).
+    base_sales: ``S_t(0) >= 0``, the sales of the unit without the treatment.
+    scale: ``scale_t > 0`` (1 for a rate, the benchmark price for a price
+      gap).
+    cost_actual: The actual cost of every unit (the budget is built from it).
+    t_ref: ``T_ref > 0`` (scalar or per unit; the normalized ``fbar`` is
+      required).
+    threshold_roi: ``r >= 0``: one number, or one value per unit.
+    budget_mode: ``"fixed"`` | ``"roi_target"``.
+    budget_increment: ``b >= -1`` (fixed only).
+    budget_reallocate: As in :func:`allocate_saturation_budget` (fixed only).
+    threshold_roi_type: ``"average"`` (default) | ``"marginal"``.
+    treatment_type: As in :func:`allocate_saturation_budget` (``"price"`` or
+      ``"percentage"``).
+
+  Returns:
+    The :class:`SaturationAllocation`; ``allocation`` is in units of the
+    treatment, ``cost`` and the budget fields are in money.
+
+  Raises:
+    ValueError: On an unknown ``budget_mode`` or ``threshold_roi_type``, a
+      negative threshold, ``roi_target`` with ``threshold_roi = 0``, a
+      ``scale`` or ``t_ref`` that is not finite and positive, or ``fixed``
+      under ``"marginal"`` with thresholds that differ by unit and include 0.
+  """
+  mode, roi_type, r_arr = _check_allocation_settings(
+      budget_mode, threshold_roi_type, threshold_roi
+  )
+  theta = np.nan_to_num(np.asarray(theta, dtype=float), nan=0.0)
+  shape = theta.shape
+  negative = theta <= 0.0
+
+  def _rows(values: Any) -> np.ndarray:
+    return np.broadcast_to(np.asarray(values, dtype=float), shape).astype(
+        float, copy=True
+    )
+
+  # The cost divides by the reference price (`scale`) and the curve by its
+  # value at `t_ref`: a value that is not finite and positive is an error of
+  # the caller, not a unit to skip.
+  scale_arr = _rows(scale)
+  t_ref_arr = _rows(t_ref)
+  for name, values in (("scale", scale_arr), ("t_ref", t_ref_arr)):
+    if np.any(~np.isfinite(values)) or np.any(values <= 0.0):
+      raise ValueError(f"{name} must be finite and > 0 for every unit.")
+  t_bar_arr = _rows(t_bar)
+  t_bar_arr = np.where(np.isfinite(t_bar_arr), np.maximum(t_bar_arr, 0.0), 0.0)
+  t_bar_arr = np.minimum(t_bar_arr, MAX_DISCOUNT_SHARE * scale_arr)
+  cost_actual = np.nan_to_num(_rows(cost_actual), nan=0.0)
+  # A unit of Z_0 is never funded; a placeholder theta keeps its functions
+  # finite.
+  model = _SalesCoupledCost(
+      family=family,
+      alpha=_rows(alpha),
+      theta=np.where(negative, 1.0, theta),
+      t_ref=t_ref_arr,
+      base_sales=np.maximum(np.nan_to_num(_rows(base_sales), nan=0.0), 0.0),
+      scale=scale_arr,
+  )
+
+  # The ROI cap T_t^r of the threshold type and the effective cap.
+  r_rows = _rows(r_arr)
+  bounded = model.marginal_roi if roi_type == "marginal" else model.roi
+  point, binds = _largest_at_or_above(bounded, r_rows, t_bar_arr)
+  t_roi = np.where(binds & (r_rows > 0.0), point, np.inf)
+  t_roi = np.where(negative, 0.0, t_roi)
+  t_bar_eff = np.minimum(t_bar_arr, t_roi)
+
+  def _cost_of(allocation: np.ndarray) -> np.ndarray:
+    return np.where(negative, 0.0, model.cost(allocation))
+
+  def _solve(
+      budget: float,
+      caps: np.ndarray,
+      roi_offset: Optional[np.ndarray] = None,
+      roi_weight: Optional[np.ndarray] = None,
+  ) -> np.ndarray:
+    """The KKT allocation within ``budget``.
+
+    At the multiplier ``mu`` every unit gets the largest ``T`` up to its cap
+    with a marginal ROI at or above ``mu`` or, with ``roi_weight``
+    (:func:`_gross_profit_target`), at or above ``r_t + mu / m_t``.
+
+    Args:
+      budget: ``K'``, in money.
+      caps: The cap of every unit, in units of the treatment.
+      roi_offset: ``r_t`` per unit, or ``None`` for one common marginal ROI.
+      roi_weight: ``1 / m_t`` per unit, or ``None``.
+
+    Returns:
+      ``T_t*`` per unit.
+    """
+    caps = np.where(negative, 0.0, caps)
+    if budget <= 0.0 or bool(np.all(negative)):
+      return np.zeros(shape)
+
+    def _allocation(mu: float) -> np.ndarray:
+      level = mu if roi_weight is None else roi_offset + mu * roi_weight
+      point, _ = _largest_at_or_above(model.marginal_roi, level, caps)
+      return np.where(negative, 0.0, point)
+
+    def _spent(mu: float) -> float:
+      return float(_cost_of(_allocation(mu)).sum())
+
+    # The budget does not bind at the multiplier 0: every unit at its cap or,
+    # with roi_weight, at the marginal ROI r_t.
+    unbound = caps if roi_weight is None else _allocation(0.0)
+    if float(_cost_of(unbound).sum()) <= budget:
+      return unbound
+
+    # Geometric bracket [mu_lo, mu_hi] with spent(mu_lo) >= K' >= spent(mu_hi).
+    mu_hi = 1.0
+    for _ in range(saturation.MAX_BISECTION_STEPS):
+      if _spent(mu_hi) <= budget:
+        break
+      mu_hi *= 2.0
+    mu_lo = mu_hi
+    for _ in range(saturation.MAX_BISECTION_STEPS):
+      if _spent(mu_lo) >= budget:
+        break
+      mu_lo /= 2.0
+    for _ in range(saturation.MAX_BISECTION_STEPS):
+      mu_mid = math.sqrt(mu_lo * mu_hi)
+      total = _spent(mu_mid)
+      if total > budget:
+        mu_lo = mu_mid
+      else:
+        mu_hi = mu_mid
+        if budget - total <= saturation.BUDGET_TOL * max(budget, 1.0):
+          break
+      if mu_hi / mu_lo - 1.0 <= 1e-15:
+        break
+    # mu_hi is the side that stays within the budget.
+    return _allocation(mu_hi)
+
+  marginal_roi = None
+  if mode == "roi_target":
+    allocation = np.where(negative, 0.0, t_bar_eff)
+    budget_k = budget_k_prime = unspent = float("nan")
+  else:
+    budget_k = compute_budget(cost_actual, budget_increment)
+    budget_k_prime = (
+        budget_k
+        if budget_reallocate
+        else compute_budget(cost_actual[~negative], budget_increment)
+    )
+    if budget_reallocate or roi_type == "marginal":
+      # One KKT solve (see allocate_saturation_budget).
+      allocation = _solve(
+          budget_k_prime,
+          t_bar_eff,
+          *_gross_profit_target(r_arr, roi_type, treatment_type, shape),
+      )
+    else:
+      # "average" without reallocation: cut only, no redistribution.
+      allocation = np.minimum(_solve(budget_k_prime, t_bar_arr), t_roi)
+    allocation = np.minimum(np.where(negative, 0.0, allocation), t_bar_arr)
+    unspent = budget_k - float(_cost_of(allocation).sum())
+    marginal_roi = model.marginal_roi(allocation)
+  cost = _cost_of(allocation)
+  return _allocation_result(
+      allocation, mode, roi_type, budget_k, budget_k_prime, float(cost.sum()),
+      unspent, marginal_roi, t_bar_arr, t_roi, t_bar_eff, negative, cost=cost,
   )
 
 
@@ -1407,7 +2478,7 @@ def optimize_saturation(
     theta: np.ndarray,
     gain: Optional[np.ndarray] = None,
     budget_increment: float = 0.0,
-    threshold_roi: float = 1.0,
+    threshold_roi: Union[float, Sequence[float]] = 1.0,
     other_cost_variables: Optional[Sequence[str]] = None,
     target_geo: str = "all",
     target_item: str = "all",
@@ -1420,15 +2491,35 @@ def optimize_saturation(
     cap_quantile: float = DEFAULT_CAP_QUANTILE,
     reallocate_within: str = "all",
     threshold_roi_type: str = "average",
+    treatment_type: str = "spend",
+    cost_function: str = COST_TREATMENT,
+    cost_scale_col: Optional[str] = None,
+    gross_margin: Optional[Union[float, Sequence[float]]] = None,
+    threshold_record: Optional[Dict[str, Any]] = None,
+    cost_record: Optional[Dict[str, Any]] = None,
     **kwargs,
 ) -> pd.DataFrame:
   """Runs the saturation-aware optimization and writes the Phase 4 outputs.
 
-  Only defined for ``treatment_type="spend"``, where the treatment column *is*
-  the money being budgeted, i.e. ``g(T) = T``.  For ``"percentage"``,
-  ``"impressions"`` and ``"price"`` a cost model ``spend = g(treatment)`` would
-  be needed to denominate the budget in currency; until that is specified the
-  orchestrator routes those types to the simple optimizer instead.
+  The budget and the ROI count money.  ``cost_function`` says how the
+  treatment ``T_t`` of a unit becomes money ``C_t(T_t)``:
+
+  * ``"treatment"`` (``treatment_type="spend"``): the treatment is the money.
+  * ``"fixed_unit_cost"``: ``C_t(T) = c_t T`` with the unit cost of the row,
+    ``c_t = actual cost / actual treatment`` (``treatment_amt`` / the
+    treatment).  It reproduces the actual cost of every unit exactly.
+  * ``"sales_coupled"`` (a ``price`` / ``percentage`` discount on all sales of
+    the row, with the sales as the outcome): ``C_t(T) = S_t(T) d / (1 - d)``,
+    ``d = T / scale_t``, where the sales ``S_t(T) = S_t(0) + theta_t fbar(T)``
+    follow the treatment and ``S_t(0) = max(S_t^actual - theta_t
+    fbar(T_t^actual), 0)`` (:func:`allocate_sales_coupled_budget`).
+
+  With a cost function other than ``"treatment"`` a row is an allocation unit
+  only where the data give the cost of its treatment, i.e. where both its
+  actual treatment and its actual cost are positive.  Every other row of the
+  target set keeps its actual treatment: a row without treatment stays
+  without (no new discount, no new delivery), because the data do not say
+  what its treatment would cost.
 
   The allocation units are the rows (geo x item x date) inside
   ``opt_periods`` that belong to ``opt_geos x opt_items`` (``None`` = all);
@@ -1475,7 +2566,9 @@ def optimize_saturation(
       for ``exp`` / ``log`` and ``c ** (-alpha)`` for ``power``. ``None`` means
       no normalization.  Ignored when ``t_ref`` is given.
     budget_increment: ``b >= -1`` (``budget_mode = fixed`` only).
-    threshold_roi: ``r = opt_threshold_roi >= 0``.
+    threshold_roi: ``r = opt_threshold_roi >= 0``: one number, or one value
+      per row (a threshold column, or the thresholds of a gross margin
+      column).
     other_cost_variables: Existing ``opt_other_cost_variables``.
     target_geo: Target geography (kept for output parity).
     target_item: Target item (kept for output parity).
@@ -1497,6 +2590,23 @@ def optimize_saturation(
       ``>= r``) | ``"marginal"`` (the marginal ROI of every unit is ``>= r``);
       see :func:`allocate_saturation_budget`.
       ``optimization.threshold_roi_type``.
+    treatment_type: ``"spend"`` (default), ``"impressions"``, ``"price"`` or
+      ``"percentage"``: it decides how the treatment is aggregated on the
+      treatment chart, how the gross profit counts the cost, and which gross
+      margin a threshold stands for (:func:`margin_from_threshold`).
+    cost_function: One of ``COST_FUNCTIONS``; see above.
+    cost_scale_col: ``"sales_coupled"`` only: the column holding ``scale_t``
+      (the benchmark price of a ``price`` treatment); ``None`` for a rate
+      (``scale_t = 1``).
+    gross_margin: The gross margin ``m`` (one number, or one value per row),
+      or ``None``.  When given, the incremental gross profit before and after
+      the optimization is added to the outputs
+      (:func:`incremental_gross_profit`).
+    threshold_record: Where ``threshold_roi`` comes from, for
+      ``optimization_metrics.csv`` (:func:`threshold_columns`).
+    cost_record: Further columns for ``optimization_metrics.csv`` that
+      describe how the cost function was selected (e.g. the result of the
+      check of a ``percentage`` cost column).
     **kwargs: ``date_col``, ``geo_col``, ``item_col``, ``sales_col``,
       ``out_dir``.
 
@@ -1505,7 +2615,10 @@ def optimize_saturation(
 
   Raises:
     ValueError: On an unknown ``budget_mode`` / ``reallocate_within`` /
-      ``threshold_roi_type`` or a ``cap_quantile`` outside ``(0, 1]``.
+      ``threshold_roi_type`` / ``cost_function``, a ``cap_quantile`` outside
+      ``(0, 1]``, a cost function other than ``"treatment"`` without the
+      cost column ``treatment_amt`` in the frame, or ``"sales_coupled"``
+      without ``t_ref`` or ``sales_col``.
   """
   other_cost_variables = list(other_cost_variables or [])
   date_col = kwargs.get("date_col", "Date")
@@ -1529,6 +2642,12 @@ def optimize_saturation(
     raise ValueError(
         f"threshold_roi_type must be one of {list(THRESHOLD_ROI_TYPES)} (got"
         f" '{threshold_roi_type}')."
+    )
+  cost_fn = str(cost_function or COST_TREATMENT)
+  if cost_fn not in COST_FUNCTIONS:
+    raise ValueError(
+        f"cost_function must be one of {list(COST_FUNCTIONS)} (got"
+        f" '{cost_function}')."
     )
 
   kpi_col = f"estimated_incremental_KPI_{treatment}"
@@ -1608,6 +2727,79 @@ def optimize_saturation(
       )
     return gain_vec * saturation.apply_saturation(t_values, family, alpha_vec)
 
+  # The ROI threshold and the gross margin of every row (a scalar is repeated).
+  n_rows = len(df_work)
+  threshold_all = _per_row(threshold_roi, n_rows)
+  threshold_scalar = _constant_threshold(threshold_roi)
+  margin_all = None if gross_margin is None else _per_row(gross_margin, n_rows)
+
+  # ---- The cost of the treatment --------------------------------------
+  # The actual money of every row: the cost column (`treatment_spend_cols`),
+  # or the treatment itself when it is the money and no such column exists.
+  # A treatment that is not money has no cost without its cost column.
+  if treatment_amt in df_work.columns:
+    actual_cost = (
+        pd.to_numeric(df_work[treatment_amt], errors="coerce")
+        .fillna(0.0)
+        .to_numpy(dtype=float)
+    )
+  elif cost_fn == COST_TREATMENT:
+    actual_cost = t_actual
+  else:
+    raise ValueError(
+        f"treatment_amt '{treatment_amt}' is not a column of the frame."
+        f" cost_function='{cost_fn}' needs this cost column: it holds the"
+        f" money that the treatment '{treatment}' cost on every row."
+    )
+  sales_col = kwargs.get("sales_col", None)
+  unit_cost = np.ones(n_rows)
+  scale = np.ones(n_rows)
+  base_sales = np.zeros(n_rows)
+  if cost_fn == COST_TREATMENT:
+    is_unit = in_scope.copy()
+  else:
+    # A row is an allocation unit only where the data give the cost of its
+    # treatment: a positive actual treatment with a positive actual cost.
+    has_cost = (t_actual > 0.0) & (actual_cost > 0.0)
+    if cost_fn == COST_SALES_COUPLED:
+      if t_ref_vec is None:
+        raise ValueError(
+            "cost_function='sales_coupled' needs t_ref (the normalized fbar)."
+        )
+      if not sales_col or sales_col not in df_work.columns:
+        raise ValueError(
+            "cost_function='sales_coupled' needs sales_col, the sales the"
+            " cost of the discount is coupled to."
+        )
+      if cost_scale_col:
+        if cost_scale_col not in df_work.columns:
+          raise ValueError(
+              f"cost_scale_col '{cost_scale_col}' is not a column of the"
+              " frame."
+          )
+        scale = pd.to_numeric(
+            df_work[cost_scale_col], errors="coerce"
+        ).to_numpy(dtype=float)
+      valid_scale = np.isfinite(scale) & (scale > 0.0)
+      scale = np.where(valid_scale, scale, 1.0)
+      has_cost &= valid_scale & (t_actual < MAX_DISCOUNT_SHARE * scale)
+      sales_actual = (
+          pd.to_numeric(df_work[sales_col], errors="coerce")
+          .fillna(0.0)
+          .to_numpy(dtype=float)
+      )
+      # S_t(0): the sales of the row without its treatment.
+      base_sales = np.maximum(sales_actual - theta * _response(t_actual), 0.0)
+    unit_cost = np.divide(
+        actual_cost, t_actual, out=np.ones(n_rows), where=has_cost
+    )
+    is_unit = in_scope & has_cost
+  # Rows of the target set that are not allocation units keep their actual
+  # treatment: without treatment (0 stays 0), or with a treatment whose cost
+  # the data do not give.
+  fixed_zero = in_scope & ~is_unit & ~(t_actual > 0.0)
+  fixed_no_cost = in_scope & ~is_unit & (t_actual > 0.0)
+
   # T_bar_t = max(Q_q(cell_t), T_t^actual): the cap_quantile-quantile of the
   # positive actual treatment within the geo x item cell of the unit (over
   # the whole frame), floored at the unit's own actual treatment.
@@ -1617,10 +2809,11 @@ def optimize_saturation(
   )
 
   # One KKT pass on the allocation units ("all"), or one per date ("date";
-  # the per-date budget K_d = (1 + b) sum_{t in d} T_t^actual keeps each
+  # the per-date budget K_d = (1 + b) sum_{t in d} C_t^actual keeps each
   # day's total fixed).  Rows without a date form one group of their own.
   t_opt = t_actual.copy()
-  unit_idx = np.flatnonzero(in_scope)
+  cost_opt = actual_cost.copy()
+  unit_idx = np.flatnonzero(is_unit)
   if scope == "date" and unit_idx.size:
     date_codes, _ = pd.factorize(dates.iloc[unit_idx].astype(str))
     groups = [unit_idx[date_codes == c] for c in np.unique(date_codes)]
@@ -1630,28 +2823,62 @@ def optimize_saturation(
   for group_idx in groups:
     if not (group_idx.size and np.any(t_bar_all[group_idx] > 0)):
       continue
-    group_result = allocate_saturation_budget(
-        family=family,
-        alpha=alpha_vec[group_idx],
-        theta=theta_eff[group_idx],
-        t_actual=t_actual[group_idx],
-        t_bar=t_bar_all[group_idx],
-        threshold_roi=threshold_roi,
-        t_ref=None if t_ref_vec is None else t_ref_vec[group_idx],
-        budget_mode=mode,
-        budget_increment=budget_increment,
-        budget_reallocate=budget_reallocate,
-        threshold_roi_type=roi_type,
+    group_threshold = (
+        threshold_all[group_idx]
+        if threshold_scalar is None
+        else threshold_scalar
     )
+    if cost_fn == COST_SALES_COUPLED:
+      group_result = allocate_sales_coupled_budget(
+          family=family,
+          alpha=alpha_vec[group_idx],
+          theta=theta_eff[group_idx],
+          t_bar=t_bar_all[group_idx],
+          base_sales=base_sales[group_idx],
+          scale=scale[group_idx],
+          cost_actual=actual_cost[group_idx],
+          t_ref=t_ref_vec[group_idx],
+          threshold_roi=group_threshold,
+          budget_mode=mode,
+          budget_increment=budget_increment,
+          budget_reallocate=budget_reallocate,
+          threshold_roi_type=roi_type,
+          treatment_type=treatment_type,
+      )
+    else:
+      group_result = allocate_saturation_budget(
+          family=family,
+          alpha=alpha_vec[group_idx],
+          theta=theta_eff[group_idx],
+          t_actual=t_actual[group_idx],
+          t_bar=t_bar_all[group_idx],
+          threshold_roi=group_threshold,
+          t_ref=None if t_ref_vec is None else t_ref_vec[group_idx],
+          budget_mode=mode,
+          budget_increment=budget_increment,
+          budget_reallocate=budget_reallocate,
+          threshold_roi_type=roi_type,
+          unit_cost=(
+              None if cost_fn == COST_TREATMENT else unit_cost[group_idx]
+          ),
+          treatment_type=treatment_type,
+      )
     t_opt[group_idx] = group_result.allocation
+    if group_result.cost is not None:
+      cost_opt[group_idx] = group_result.cost
     group_results.append((group_idx, group_result))
 
   # `f` is reported on the SAME scale Phases 1-3 used, i.e.
   # fbar(T/c; alpha, T_ref) or, without t_ref, f(T/c; alpha).
   f_opt = _response(t_opt)
   kpi_opt = f_opt * theta
-  # Rows outside the target set keep their pre-optimization values.
-  kpi_opt = np.where(in_scope, kpi_opt, kpi_actual)
+  # Rows that were not optimized keep their pre-optimization values: the rows
+  # outside the target set and, with a cost function, the rows that are not
+  # allocation units.
+  kpi_opt = np.where(is_unit, kpi_opt, kpi_actual)
+  if cost_fn == COST_TREATMENT:
+    # The treatment IS the money, so C(T) = T.
+    cost_opt = np.where(in_scope, t_opt, actual_cost)
 
   # ---- Outputs: consolidated CSV columns -----------------------------
   col_t = f"optimized_{treatment}"
@@ -1659,30 +2886,20 @@ def optimize_saturation(
   col_spend = f"optimized_{treatment}_spend"
   col_kpi = f"optimized_incremental_KPI_{treatment}"
   col_roi = f"optimized_roi_{treatment}"
+  col_profit = f"incremental_gross_profit_{treatment}"
+  col_opt_profit = f"optimized_incremental_gross_profit_{treatment}"
 
   df_work[col_t] = t_opt
   df_work[col_tf] = np.where(in_scope, f_opt, _response(t_actual))
   df_work[col_kpi] = kpi_opt
-
-  # `treatment_type="spend"`: the treatment IS the spend, so g(T) = T.
-  spend_opt = t_opt.copy()
-  if treatment_amt in df_work.columns:
-    actual_spend_full = (
-        pd.to_numeric(df_work[treatment_amt], errors="coerce")
-        .fillna(0.0)
-        .to_numpy(dtype=float)
-    )
-  else:
-    actual_spend_full = t_actual
-  spend_opt = np.where(in_scope, spend_opt, actual_spend_full)
-  df_work[col_spend] = spend_opt
+  df_work[col_spend] = cost_opt
 
   with np.errstate(divide="ignore", invalid="ignore"):
     df_work[col_roi] = np.divide(
         kpi_opt,
-        spend_opt,
+        cost_opt,
         out=np.zeros_like(kpi_opt, dtype=float),
-        where=spend_opt != 0,
+        where=cost_opt != 0,
     )
 
   if outcome_col and outcome_col in df_work.columns:
@@ -1691,15 +2908,25 @@ def optimize_saturation(
         kpi_opt - kpi_actual
     )
 
+  if margin_all is not None:
+    df_work[col_profit] = incremental_gross_profit(
+        kpi_actual, actual_cost, margin_all, treatment_type
+    )
+    df_work[col_opt_profit] = incremental_gross_profit(
+        kpi_opt, cost_opt, margin_all, treatment_type
+    )
+
   # ---- Outputs: optimization_metrics.csv -----------------------------
   # Per-unit statistics kept index-aligned so that every
   # geo / item / 'all' row of the metrics aggregates exactly its own units.
   unit_frame = pd.DataFrame(
       {
-          "is_unit": in_scope,
+          "is_unit": is_unit,
           "negative": False,
           "capped": False,
           "at_support_cap": False,
+          "fixed_zero": fixed_zero,
+          "fixed_no_cost": fixed_no_cost,
           "t_bar": t_bar_all,
       },
       index=df_work.index,
@@ -1709,19 +2936,28 @@ def optimize_saturation(
     unit_frame.loc[rows, "negative"] = group_result.negative_roi
     unit_frame.loc[rows, "capped"] = group_result.capped_by_roi
     unit_frame.loc[rows, "at_support_cap"] = group_result.capped_by_support
-  # mu*: one value under "all"; one per date under "date" (reported as the
-  # median with its min / max; NaN under roi_target).
-  mu_values = np.asarray(
+  # The marginal ROI at the optimum (the smallest one among the funded units
+  # of a solve): one value under "all"; one per date under "date" (reported
+  # as the median with its min / max; NaN under roi_target).
+  marginal_values = np.asarray(
       [r.marginal_roi_at_optimum for _, r in group_results], dtype=float
   )
-  mu_values = mu_values[np.isfinite(mu_values)]
-  if mu_values.size:
-    mu_star = float(np.median(mu_values))
-    mu_min, mu_max = float(mu_values.min()), float(mu_values.max())
+  marginal_values = marginal_values[np.isfinite(marginal_values)]
+  if marginal_values.size:
+    marginal_median = float(np.median(marginal_values))
+    marginal_min = float(marginal_values.min())
+    marginal_max = float(marginal_values.max())
   else:
-    mu_star = mu_min = mu_max = float("nan")
+    marginal_median = marginal_min = marginal_max = float("nan")
   b_inc = float(budget_increment) if mode == "fixed" else None
   b_realloc = bool(budget_reallocate) if mode == "fixed" else None
+  # The money the budget is built from and the money the allocation costs,
+  # per unit (the treatment itself when it is the money).
+  if cost_fn == COST_TREATMENT:
+    budget_base, budget_used = t_actual, t_opt
+  else:
+    budget_base = np.where(is_unit, actual_cost, 0.0)
+    budget_used = np.where(is_unit, cost_opt, 0.0)
 
   geos = [target_geo] if target_geo != "all" else ["all"]
   if target_geo == "all" and geo_col and geo_col in df_work.columns:
@@ -1764,15 +3000,21 @@ def optimize_saturation(
       sub_alpha = alpha_series.loc[df_sub.index]
       sub_pos = df_work.index.get_indexer(df_sub.index)
       sub_units = unit_frame.loc[df_sub.index]
-      sub_t_actual = float(np.sum(t_actual[sub_pos]))
-      k_sub = (
-          (1.0 + float(budget_increment)) * sub_t_actual
+      sub_budget_base = float(np.sum(budget_base[sub_pos]))
+      budget_sub = (
+          (1.0 + float(budget_increment)) * sub_budget_base
           if mode == "fixed"
           else None
       )
-      k_out_sub = float(np.sum(t_opt[sub_pos]))
+      allocated_cost_sub = float(np.sum(budget_used[sub_pos]))
+      threshold_cols = threshold_columns(
+          threshold_all[sub_pos],
+          None if margin_all is None else margin_all[sub_pos],
+          treatment_type,
+          threshold_record,
+      )
 
-      results.append({
+      row = {
           "treatment": treatment,
           "other_cost_variables": other_cost_variables,
           "target_geo": geo_value,
@@ -1781,7 +3023,7 @@ def optimize_saturation(
               periods[0] if periods else str(start_date.date())
           ),
           "periods_end_date": periods[1] if periods else str(end_date.date()),
-          "threshold_roi": threshold_roi,
+          "threshold_roi": threshold_cols.pop("threshold_roi"),
           # What the threshold bounds: the ROI of every unit ("average") or
           # its marginal ROI ("marginal").
           "threshold_roi_type": roi_type,
@@ -1811,12 +3053,15 @@ def optimize_saturation(
           "reduction_of_cost_of_treatment": reduction,
           "total_cost_of_other_cost_variables": total_cost_cv,
           "increase_pct_of_total_cost_of_other_cost_variables": increase_pct,
-          # Optimization statistics.  K / K_out /
+          # Optimization statistics.  budget / allocated_cost /
           # unspent_budget and the unit counts are aggregated over the units
           # of this row (so a geo row may show a negative unspent_budget when
           # budget was reallocated INTO the geo); budget_mode, the scope and
-          # mu* are properties of the whole problem (mu* per date under
-          # reallocate_within = "date": median with min / max).
+          # the marginal ROI at the optimum are properties of the whole
+          # problem (one value per date under reallocate_within = "date":
+          # median with min / max).  budget and
+          # allocated_cost are in money (the cost of the allocation units);
+          # budget is empty under budget_mode = "roi_target".
           "budget_mode": mode,
           "budget_reallocate": b_realloc,
           "reallocate_within": scope,
@@ -1825,23 +3070,40 @@ def optimize_saturation(
           # no carryover / adstock, so spend moves across the allocation
           # units (rows) as allowed by reallocate_within.
           "assumptions": "no_carryover",
-          "K": k_sub,
-          "K_out": k_out_sub,
-          "unspent_budget": None if k_sub is None else float(k_sub - k_out_sub),
+          "budget": budget_sub,
+          "allocated_cost": allocated_cost_sub,
+          "unspent_budget": (
+              None
+              if budget_sub is None
+              else float(budget_sub - allocated_cost_sub)
+          ),
           "marginal_roi_at_optimum": (
-              None if not np.isfinite(mu_star) else float(mu_star)
+              None if not np.isfinite(marginal_median) else marginal_median
           ),
           "marginal_roi_at_optimum_min": (
-              None if not np.isfinite(mu_min) else float(mu_min)
+              None if not np.isfinite(marginal_min) else marginal_min
           ),
           "marginal_roi_at_optimum_max": (
-              None if not np.isfinite(mu_max) else float(mu_max)
+              None if not np.isfinite(marginal_max) else marginal_max
           ),
           "n_units": int(sub_units["is_unit"].sum()),
           "n_units_excluded_negative_roi": int(sub_units["negative"].sum()),
           "n_units_capped_by_roi": int(sub_units["capped"].sum()),
           "n_units_at_support_cap": int(sub_units["at_support_cap"].sum()),
-      })
+          # The treatment type, the cost function in force and the rows of
+          # the target set that keep their actual treatment because the data
+          # give no cost for it.
+          "treatment_type": treatment_type,
+          "cost_function": cost_fn,
+          "n_rows_fixed_zero_treatment": int(sub_units["fixed_zero"].sum()),
+          "n_rows_fixed_no_cost": int(sub_units["fixed_no_cost"].sum()),
+      }
+      row.update(cost_record or {})
+      row.update(threshold_cols)
+      if margin_all is not None:
+        row[col_profit] = float(df_sub[col_profit].sum())
+        row[col_opt_profit] = float(df_sub[col_opt_profit].sum())
+      results.append(row)
 
   if results:
     pd.DataFrame(results).to_csv(
@@ -1865,13 +3127,17 @@ def optimize_saturation(
       date_col=date_col,
       geo_col=geo_col,
       item_col=item_col,
-      sales_col=kwargs.get("sales_col", None),
+      sales_col=sales_col,
       outcome_col=outcome_col,
       opt_outcome_col=opt_outcome_col,
       threshold_roi=threshold_roi,
       opt_dir=opt_dir,
       start_date=start_date,
       end_date=end_date,
+      treatment_type=treatment_type,
+      threshold_roi_type=roi_type,
+      profit_col=col_profit if margin_all is not None else None,
+      opt_profit_col=col_opt_profit if margin_all is not None else None,
   )
   return df_work
 
@@ -1883,6 +3149,7 @@ def _timeseries_line_chart(
     title: str,
     start_date: Any,
     end_date: Any,
+    y_label: str = "Amount",
 ) -> None:
   """Draws a date-indexed line chart with one line per entry of ``series``.
 
@@ -1897,12 +3164,13 @@ def _timeseries_line_chart(
     start_date: Inclusive start of the optimization period (shaded band with
       dashed edges, see :func:`_mark_period`).
     end_date: Inclusive end of the optimization period.
+    y_label: Y-axis label.
   """
   fig, (ax,) = _timeseries_figure(1)
   for values, color, label in series:
     ax.plot(dates, values, color=color, linewidth=3, label=label)
   _mark_period(ax, start_date, end_date)
-  _style_timeseries_panel(ax, title, "Amount")
+  _style_timeseries_panel(ax, title, y_label)
   _style_date_axis(ax)
   fig.savefig(out_path, dpi=200)
   plt.close(fig)
@@ -1916,7 +3184,7 @@ def _plot_outcome_chart(
     outcome_col: Optional[str],
     opt_outcome_col: Optional[str],
     opt_dir: str,
-    threshold_roi: float,
+    threshold_roi: Any,
     start_date: Any,
     end_date: Any,
 ) -> None:
@@ -1960,7 +3228,7 @@ def _plot_outcome_chart(
           ),
       ],
       os.path.join(opt_dir, f"{prefix}_{outcome_col}.png"),
-      f"{title_prefix} {outcome_col} (Threshold={threshold_roi})",
+      f"{title_prefix} {outcome_col}{_threshold_text(threshold_roi)}",
       start_date,
       end_date,
   )
@@ -1976,11 +3244,12 @@ def _plot_spend_charts(
     outcome_col: Optional[str],
     opt_outcome_col: Optional[str],
     opt_dir: str,
-    threshold_roi: float,
+    threshold_roi: Any,
     start_date: Any,
     end_date: Any,
+    treatment_y_label: str = "Amount",
 ) -> None:
-  """Writes the ``treatment_types="spend"`` two-line charts for one dimension.
+  """Writes the two-line charts of the saturation optimizer for one dimension.
 
   Each chart carries exactly two lines so the comparison it is meant to
   support is unambiguous:
@@ -2008,6 +3277,8 @@ def _plot_spend_charts(
     threshold_roi: The ROI floor, annotated in the titles.
     start_date: Inclusive start of the optimization period.
     end_date: Inclusive end of the optimization period.
+    treatment_y_label: Y-axis label of the treatment chart (a non-spend
+      treatment names its unit and aggregation there).
   """
   dates = df_ts[date_col]
 
@@ -2020,9 +3291,10 @@ def _plot_spend_charts(
         ],
         os.path.join(opt_dir, f"{prefix}_original_vs_optimal_treatment.png"),
         f"{title_prefix} Original vs Optimal Treatment"
-        f" (Threshold={threshold_roi})",
+        f"{_threshold_text(threshold_roi)}",
         start_date,
         end_date,
+        y_label=treatment_y_label,
     )
 
   _plot_outcome_chart(
@@ -2039,6 +3311,53 @@ def _plot_spend_charts(
   )
 
 
+def _with_weighted_means(
+    df_ts: pd.DataFrame,
+    subset: pd.DataFrame,
+    date_col: str,
+    value_cols: Sequence[str],
+    weight_col: Optional[str],
+) -> pd.DataFrame:
+  """Replaces the per-date sums of ``value_cols`` by weighted means.
+
+  Args:
+    df_ts: The date-aggregated frame (sums), sorted by date.
+    subset: The row-level frame ``df_ts`` was aggregated from.
+    date_col: Date column.
+    value_cols: The columns to average (the actual and the optimized
+      treatment).
+    weight_col: The actual sales, the weights; a date whose weights add up to
+      0 (or a missing ``weight_col``) gets the plain mean.
+
+  Returns:
+    ``df_ts`` with ``value_cols`` holding the weighted mean of every date.
+  """
+  if not value_cols:
+    return df_ts
+  frame = pd.DataFrame({date_col: subset[date_col].to_numpy()})
+  if weight_col and weight_col in subset.columns:
+    weights = np.maximum(_numeric(subset[weight_col]), 0.0)
+  else:
+    weights = np.zeros(len(subset))
+  frame["__weight__"] = weights
+  frame["__count__"] = 1.0
+  for col in value_cols:
+    values = _numeric(subset[col])
+    frame[f"__weighted__{col}"] = weights * values
+    frame[f"__plain__{col}"] = values
+  sums = frame.groupby(date_col, as_index=False, observed=False).sum()
+  means = pd.DataFrame({date_col: sums[date_col]})
+  weight_total = sums["__weight__"].where(sums["__weight__"] > 0.0)
+  for col in value_cols:
+    weighted = sums[f"__weighted__{col}"] / weight_total
+    plain = sums[f"__plain__{col}"] / sums["__count__"]
+    means[col] = weighted.fillna(plain)
+  out = df_ts.drop(columns=list(value_cols)).merge(
+      means, on=date_col, how="left"
+  )
+  return out.sort_values(date_col)
+
+
 def _plot_saturation_optimization(
     df_work: pd.DataFrame,
     treatment: str,
@@ -2053,18 +3372,24 @@ def _plot_saturation_optimization(
     sales_col: Optional[str],
     outcome_col: Optional[str],
     opt_outcome_col: Optional[str],
-    threshold_roi: float,
+    threshold_roi: Any,
     opt_dir: str,
     start_date: Any,
     end_date: Any,
+    treatment_type: str = "spend",
+    threshold_roi_type: Optional[str] = None,
+    profit_col: Optional[str] = None,
+    opt_profit_col: Optional[str] = None,
 ) -> None:
   """Draws the optimization charts for every dimension.
 
   Emits, for ``total``, each geo and each item, the two two-line charts of
-  :func:`_plot_spend_charts` and the three before / after charts shared with
-  the simple optimizer (:func:`plot_before_after_charts`).  Only
-  ``treatment_type="spend"`` reaches this code path; other treatment types
-  are routed to the simple optimizer by the orchestrator.
+  :func:`_plot_spend_charts` and the before / after charts shared with the
+  simple optimizer (:func:`plot_before_after_charts`).  Every treatment type
+  gets the same charts.  The treatment chart of a non-spend treatment shows
+  the treatment in its own unit, aggregated per date as
+  :func:`treatment_aggregation` says (impressions: sum; ``percentage`` /
+  ``price``: mean weighted by the actual sales).
 
   Args:
     df_work: The working frame already carrying the ``optimized_*`` columns.
@@ -2085,9 +3410,17 @@ def _plot_saturation_optimization(
     opt_dir: Destination directory (``.../007_optimization``).
     start_date: Inclusive start of the optimization period.
     end_date: Inclusive end of the optimization period.
+    treatment_type: The treatment type.
+    threshold_roi_type: ``"average"`` or ``"marginal"`` (named next to the
+      threshold line of the ROI chart).
+    profit_col: Incremental gross profit before the optimization, or ``None``
+      when no gross margin was given.
+    opt_profit_col: Incremental gross profit after the optimization, or
+      ``None``.
   """
   if not date_col or date_col not in df_work.columns:
     return
+  treatment_agg = treatment_aggregation(treatment_type)
 
   spend_col = treatment_amt if treatment_amt in df_work.columns else treatment
 
@@ -2107,6 +3440,12 @@ def _plot_saturation_optimization(
       opt_spend_col=opt_spend_col,
       kpi_col=kpi_col,
       opt_kpi_col=opt_kpi_col,
+      treatment_col=treatment if treatment_agg else None,
+      opt_treatment_col=opt_treatment_col if treatment_agg else None,
+      treatment_agg=treatment_agg,
+      weight_col=sales_col,
+      profit_col=profit_col,
+      opt_profit_col=opt_profit_col,
       out_dir=opt_dir,
   )
 
@@ -2122,12 +3461,19 @@ def _plot_saturation_optimization(
       opt_treatment_col,
       outcome_col,
       opt_outcome_col,
+      profit_col,
+      opt_profit_col,
   ]
   agg_dict = {
       col: "sum" for col in candidate_cols if col and col in chart_frame.columns
   }
   if not agg_dict:
     return
+  treatment_y_label = "Amount"
+  if treatment_agg == TREATMENT_AGG_SUM:
+    treatment_y_label = f"{treatment} (sum)"
+  elif treatment_agg == TREATMENT_AGG_WEIGHTED_MEAN:
+    treatment_y_label = f"{treatment} (mean weighted by actual sales)"
 
   for level_type, level_value in levels:
     if level_type == "total":
@@ -2147,6 +3493,16 @@ def _plot_saturation_optimization(
         .agg(agg_dict)
         .sort_values(date_col)
     )
+    if treatment_agg == TREATMENT_AGG_WEIGHTED_MEAN:
+      # A rate or a price gap does not add up over rows: replace the sums by
+      # the mean of every date with the actual sales as weights.
+      df_ts = _with_weighted_means(
+          df_ts,
+          subset,
+          date_col,
+          [c for c in (treatment, opt_treatment_col) if c in subset.columns],
+          sales_col,
+      )
 
     _plot_spend_charts(
         df_ts,
@@ -2161,6 +3517,7 @@ def _plot_saturation_optimization(
         threshold_roi=threshold_roi,
         start_date=start_date,
         end_date=end_date,
+        treatment_y_label=treatment_y_label,
     )
     plot_before_after_charts(
         df_ts,
@@ -2175,4 +3532,7 @@ def _plot_saturation_optimization(
         threshold_roi=threshold_roi,
         start_date=start_date,
         end_date=end_date,
+        threshold_roi_type=threshold_roi_type,
+        profit_col=profit_col,
+        opt_profit_col=opt_profit_col,
     )

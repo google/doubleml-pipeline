@@ -142,13 +142,13 @@ _FAQ_MESSAGES = (
         "doubleml_pipeline.workflow",
         "optimize=True with simple_optimization=False requires a saturation",
     ),
-    ("doubleml_pipeline.workflow", "contains values outside [0.0, 1.0]"),
     (
         "doubleml_pipeline.workflow",
-        (
-            "simple_optimization is forced to True because the saturation-aware"
-            " optimizer is only implemented for treatment_type='spend'"
-        ),
+        "contains values below 0 or of 1 (100%) or more",
+    ),
+    (
+        "doubleml_pipeline.workflow",
+        "opt_threshold_roi and opt_gross_margin were both given.",
     ),
     (
         "doubleml_pipeline.workflow",

@@ -26,12 +26,14 @@
   and the 95 % prediction band.
 * The report file name of ``html_extraction``, the rows of its header (the
   CATE settings on one row and the Phase 0 rows ``Selected family`` /
-  ``Decision``) and the tiles of the two CATE charts.
+  ``Decision``), the tiles of the two CATE charts, and the conversion of
+  names that contain ``<``, ``&`` or quotes wherever the report writes them.
 
 ``plot_sensitivity_contour`` is covered with the sensitivity analysis in
 test_sensitivity.py.
 """
 
+import html as html_lib
 import json
 import os
 import re
@@ -1214,6 +1216,37 @@ class PlotsTest(unittest.TestCase):
     self.assertIn("red dot = (T_ref, 1)", footnote)
 
 
+class ReportTextConversionTest(unittest.TestCase):
+  """How ``html_extraction`` writes a name from the data into the report."""
+
+  # pylint: disable=protected-access
+
+  def test_html_text_and_attribute_value(self):
+    self.assertEqual(
+        html_extraction._esc("a<b & \"c\" 'd'"),
+        "a&lt;b &amp; &quot;c&quot; &#x27;d&#x27;",
+    )
+    self.assertEqual(html_extraction._esc(12.5), "12.5")
+
+  def test_argument_of_an_inline_handler(self):
+    name = "it's \"x\" \\ </a>"
+    argument = html_extraction._js_arg(name)
+    # No character that ends the attribute or starts an element is left ...
+    for char in "\"'<>":
+      self.assertNotIn(char, argument)
+    # ... and the browser reads the attribute back as the string literal.
+    self.assertEqual(json.loads(html_lib.unescape(argument)), name)
+
+  def test_json_inside_the_script_block(self):
+    value = {"geo": "</script><!-- a & b -->"}
+    text = html_extraction._json_for_script(value)
+    for char in "<>&":
+      self.assertNotIn(char, text)
+    self.assertEqual(json.loads(text), value)
+
+  # pylint: enable=protected-access
+
+
 class ReportFilenameTest(unittest.TestCase):
   """The report is named ``<treatment>_<outcome>_<family>.html``."""
 
@@ -1275,12 +1308,24 @@ class GenerateHtmlReportTest(unittest.TestCase):
 
   @staticmethod
   def _header_rows(html):
-    """The ``<strong>label:</strong> value`` rows of the header box, in order."""
+    """The ``<strong>label:</strong> value`` rows of the header box, in order.
+
+    Args:
+      html: The HTML report.
+
+    Returns:
+      ``(label, value)`` of every row as the reader sees them (character
+      references such as ``&gt;`` decoded).
+    """
     start = html.index('class="header-bg"')
     end = html.index('class="tab-buttons"', start)
-    return re.findall(
+    rows = re.findall(
         r"<strong>([^<]+):</strong> ([^<]*?) ?(?:<br>|\n)", html[start:end]
     )
+    return [
+        (html_lib.unescape(label), html_lib.unescape(value))
+        for label, value in rows
+    ]
 
   @staticmethod
   def _header_lines(html):
@@ -1290,7 +1335,8 @@ class GenerateHtmlReportTest(unittest.TestCase):
       html: The HTML report.
 
     Returns:
-      The text of every row (tags removed, spaces collapsed), in order.
+      The text of every row (tags removed, character references decoded,
+      spaces collapsed), in order.
     """
     start = html.index('<div class="header-bg">')
     end = html.index('<div class="tab-buttons">', start)
@@ -1298,7 +1344,7 @@ class GenerateHtmlReportTest(unittest.TestCase):
     for row in re.split(r"<br>|</div>", html[start:end]):
       text = " ".join(re.sub(r"<[^>]+>", "", row).split())
       if text:
-        lines.append(text)
+        lines.append(html_lib.unescape(text))
     return lines
 
   def test_generates_report_without_ai_assistant_tab(self):
@@ -1356,10 +1402,150 @@ class GenerateHtmlReportTest(unittest.TestCase):
       report_path = html_extraction.generate_html_report(tmp)
       with open(report_path, encoding="utf-8") as f:
         html = f.read()
-    # `Unspent budget` is `K - K_out`.  Rounding can leave it at -5.8e-11,
-    # which the number formatter of the browser prints as "-0".  The test has
-    # no browser, so it checks that the report carries the rule.
+    # `Unspent budget` is `budget - allocated_cost`.  Rounding can leave it at
+    # -5.8e-11, which the number formatter of the browser prints as "-0".  The
+    # test has no browser, so it checks that the report carries the rule.
     self.assertIn('return text === "-0" ? "0" : text;', html)
+
+  def _html_of_run(self, metadata, summary=True):
+    """Renders a run with ``metadata`` and returns the report.
+
+    Args:
+      metadata: The content of ``metadata.json``.
+      summary: Whether the run has its summary CSV.
+
+    Returns:
+      The HTML report.
+    """
+    with tempfile.TemporaryDirectory() as tmp:
+      self._write_run(tmp, metadata)
+      if not summary:
+        os.remove(os.path.join(tmp, pipeline_io.SUMMARY_FILE))
+      report_path = html_extraction.generate_html_report(tmp)
+      with open(report_path, encoding="utf-8") as f:
+        return f.read()
+
+  def test_ground_truth_metrics_come_from_the_metadata_without_a_summary(self):
+    """Without the summary CSV the page shows the metrics of metadata.json."""
+    metadata = {
+        "treatment_cols": ["tv_spend"],
+        "outcome_col": "sales",
+        "treatment_types": {"tv_spend": "spend"},
+        "x_cols_list": [["price"]],
+        "date_col": "date",
+        "ground_truth_existence": True,
+    }
+    total = {"SMAPE": 12.5, "R_squared": 0.8, "MAE": 3.0, "RMSE": 4.0}
+    by_scope = {"total": total, "geo:East": {**total, "SMAPE": 20.0}}
+
+    def embedded(**changed):
+      html = self._html_of_run({**metadata, **changed}, summary=False)
+      return json.loads(re.search(r"const gtMetrics = (.*);\n", html).group(1))
+
+    # The pipeline writes the metrics of the total: shown for the total.
+    self.assertEqual(embedded(ground_truth_metrics=total), {"total": total})
+    # Metrics that are keyed by scope already are shown under their scopes.
+    self.assertEqual(embedded(ground_truth_metrics=by_scope), by_scope)
+    # A run without ground truth shows none.
+    self.assertEqual(
+        embedded(ground_truth_existence=False, ground_truth_metrics=total), {}
+    )
+
+  @staticmethod
+  def _selector_entries(html, selector_id):
+    """The ``(value, label)`` pairs of a selector, or None without it."""
+    selector = re.search(
+        rf'<select id="{re.escape(selector_id)}"[^>]*>(.*?)</select>',
+        html,
+        re.DOTALL,
+    )
+    if selector is None:
+      return None
+    return re.findall(
+        r"<option value='([^']*)'>([^<]*)</option>", selector.group(1)
+    )
+
+  def test_sensitivity_tab_lists_the_scopes_of_sensitivity_scope(self):
+    """``sensitivity_scope`` decides the entries of the second selector."""
+    metadata = {
+        "treatment_cols": ["tv_spend"],
+        "outcome_col": "sales",
+        "treatment_types": {"tv_spend": "spend"},
+        "x_cols_list": [["price"]],
+        "date_col": "date",
+        "geo_col": "region",
+        "geos": ["East", "West"],
+        "item_col": "product",
+        "items": ["tea"],
+    }
+
+    def entries(sensitivity_scope):
+      html = self._html_of_run(
+          {**metadata, "sensitivity_scope": sensitivity_scope}
+      )
+      return self._selector_entries(html, "sel_006_dim")
+
+    self.assertEqual(
+        entries(["total", "geo"]),
+        [
+            ("total", "Total"),
+            ("geo:East", "geo:East"),
+            ("geo:West", "geo:West"),
+        ],
+    )
+    self.assertEqual(
+        entries(["geo", "item"]),
+        [
+            ("geo:East", "geo:East"),
+            ("geo:West", "geo:West"),
+            ("item:tea", "item:tea"),
+        ],
+    )
+    # Only the total was analysed: the tab has no second selector.
+    self.assertIsNone(entries(["total"]))
+
+  def test_optimization_tab_selector_lists_the_geos_and_the_items(self):
+    """The selector of the optimization tab offers every geo and item."""
+    html = self._html_of_run({
+        "treatment_cols": ["tv_spend"],
+        "outcome_col": "sales",
+        "treatment_types": {"tv_spend": "spend"},
+        "x_cols_list": [["price"]],
+        "date_col": "date",
+        "geo_col": "region",
+        "geos": ["East", "West"],
+        "item_col": "product",
+        "items": ["tea"],
+    })
+
+    self.assertEqual(
+        self._selector_entries(html, "sel_007_dim"),
+        [
+            ("total", "Total"),
+            ("geo:East", "geo:East"),
+            ("geo:West", "geo:West"),
+            ("item:tea", "item:tea"),
+        ],
+    )
+
+  def test_roi_by_geo_tab_selector_lists_the_total_and_the_months(self):
+    """A non-spend treatment with geos gets a selector of the 12 months."""
+    html = self._html_of_run({
+        "treatment_cols": ["discount"],
+        "outcome_col": "sales",
+        "treatment_types": {"discount": "percentage"},
+        "treatment_spend_cols": {"discount": "discount_cost"},
+        "x_cols_list": [["price"]],
+        "date_col": "date",
+        "geo_col": "region",
+        "geos": ["East", "West"],
+    })
+
+    self.assertEqual(
+        self._selector_entries(html, "sel_discount_004_month"),
+        [("total", "Total")]
+        + [(f"month:{month}", f"month:{month}") for month in range(1, 13)],
+    )
 
   def _header_rows_of_run(self, metadata):
     """Renders a run with ``metadata`` and returns its header rows as a dict."""
@@ -1426,7 +1612,7 @@ class GenerateHtmlReportTest(unittest.TestCase):
     self.assertEqual(rows["Decision"], "n/a")
 
   def test_header_simple_optimization_shows_selection_and_fallback(self):
-    """User selection and final decision: derived, forced, linear fallback."""
+    """User selection and final decision: derived, linear fallback."""
     base = {
         "treatment_cols": ["tv_spend"],
         "outcome_col": "sales",
@@ -1442,7 +1628,6 @@ class GenerateHtmlReportTest(unittest.TestCase):
         "simple_optimization": False,
         "simple_optimization_requested": None,
         "simple_optimization_derived": False,
-        "simple_optimization_forced": False,
     })
     self.assertEqual(
         rows["Simple Optimization"],
@@ -1456,7 +1641,6 @@ class GenerateHtmlReportTest(unittest.TestCase):
         "simple_optimization": False,
         "simple_optimization_requested": False,
         "simple_optimization_derived": False,
-        "simple_optimization_forced": False,
         "saturation_phase0": {
             "tv_spend": {"decision": "linear", "selected_family": None}
         },
@@ -1477,7 +1661,6 @@ class GenerateHtmlReportTest(unittest.TestCase):
         "simple_optimization": False,
         "simple_optimization_requested": False,
         "simple_optimization_derived": False,
-        "simple_optimization_forced": False,
         "phase4_optimization": {
             "tv_spend": {"phase4_fallback_to_linear": False},
             "radio_spend": {"phase4_fallback_to_linear": True},
@@ -1499,7 +1682,6 @@ class GenerateHtmlReportTest(unittest.TestCase):
         "simple_optimization": False,
         "simple_optimization_requested": False,
         "simple_optimization_derived": False,
-        "simple_optimization_forced": False,
         "phase4_optimization": {
             "tv_spend": {"phase4_fallback_to_linear": True}
         },
@@ -1510,27 +1692,12 @@ class GenerateHtmlReportTest(unittest.TestCase):
         " radio_spend: False (linear fallback: Phase 0 selected linear for"
         " tv_spend)",
     )
-    # Explicit False forced to True by a non-spend treatment.
-    rows = self._header_rows_of_run({
-        **base,
-        "treatment_types": {"tv_spend": "impressions"},
-        "simple_optimization": True,
-        "simple_optimization_requested": False,
-        "simple_optimization_derived": False,
-        "simple_optimization_forced": True,
-    })
-    self.assertEqual(
-        rows["Simple Optimization"],
-        "user selection: False | final decision: True (forced: non-spend"
-        " treatment)",
-    )
     # Explicit True.
     rows = self._header_rows_of_run({
         **base,
         "simple_optimization": True,
         "simple_optimization_requested": True,
         "simple_optimization_derived": True,
-        "simple_optimization_forced": False,
     })
     self.assertEqual(
         rows["Simple Optimization"],
@@ -1543,7 +1710,6 @@ class GenerateHtmlReportTest(unittest.TestCase):
         "simple_optimization": True,
         "simple_optimization_requested": None,
         "simple_optimization_derived": True,
-        "simple_optimization_forced": False,
     })
     self.assertEqual(
         rows["Simple Optimization"],
@@ -1884,6 +2050,289 @@ class GenerateHtmlReportTest(unittest.TestCase):
     # A metrics file written before the setting existed has no such entry.
     _, metrics = self._optimization_metrics_of_run(row)
     self.assertNotIn("threshold_roi_type", metrics)
+
+  def test_optimization_tab_shows_cost_function_margin_and_profit(self):
+    """Cost function, gross margin, fixed rows and gross profit reach the tab."""
+    row = {
+        "treatment": "tv_spend",
+        "target_geo": "all",
+        "target_item": "all",
+        "saturation_family": "tanh",
+        "budget_mode": "roi_target",
+        "threshold_roi_type": "marginal",
+        "threshold_roi": 1.5,
+        "threshold_roi_min": 1.5,
+        "threshold_roi_max": 1.5,
+        "threshold_roi_source": "opt_gross_margin",
+        "threshold_roi_formula": "(1 - m) / m",
+        "gross_margin": 0.4,
+        "gross_margin_min": 0.4,
+        "gross_margin_max": 0.4,
+        "treatment_type": "percentage",
+        "cost_function": "sales_coupled",
+        "cost_column": "discount_cost",
+        "n_rows_cost_formula_checked": 804,
+        "n_rows_cost_formula_match": 804,
+        "n_rows_fixed_zero_treatment": 52,
+        "n_rows_fixed_no_cost": 0,
+        "incremental_gross_profit_tv_spend": 100.0,
+        "optimized_incremental_gross_profit_tv_spend": 150.0,
+    }
+    html, metrics = self._optimization_metrics_of_run(row)
+    self.assertEqual(metrics["threshold"], 1.5)
+    self.assertEqual(metrics["threshold_source"], "opt_gross_margin")
+    self.assertEqual(metrics["threshold_formula"], "(1 - m) / m")
+    self.assertEqual(metrics["gross_margin"], 0.4)
+    self.assertEqual(metrics["treatment_type"], "percentage")
+    self.assertEqual(metrics["cost_function"], "sales_coupled")
+    self.assertEqual(metrics["cost_column"], "discount_cost")
+    self.assertEqual(metrics["n_rows_cost_formula_checked"], 804)
+    self.assertEqual(metrics["n_rows_cost_formula_match"], 804)
+    self.assertEqual(metrics["n_rows_fixed_zero_treatment"], 52)
+    self.assertEqual(metrics["profit"], 100.0)
+    self.assertEqual(metrics["opt_profit"], 150.0)
+    self.assertNotIn("implied_gross_margin", metrics)
+    self.assertNotIn("threshold_column", metrics)
+    # The lines of the tab that show them.
+    for text in (
+        "Gross margin (opt_gross_margin):",
+        "Cost function:",
+        "Rows kept at their actual treatment:",
+        "Incremental Gross Profit in the Period:",
+        "Incremental Gross Profit Uplift:",
+    ):
+      self.assertIn(text, html)
+    # Without a margin: the margin at which the threshold breaks even, and no
+    # gross profit.  A threshold column is named.
+    plain = {
+        k: v
+        for k, v in row.items()
+        if "gross" not in k and k != "threshold_roi_formula"
+    }
+    plain.update(threshold_roi_source="opt_threshold_roi",
+                 threshold_roi_column="roi_floor",
+                 implied_gross_margin=0.4)
+    _, metrics = self._optimization_metrics_of_run(plain)
+    self.assertEqual(metrics["implied_gross_margin"], 0.4)
+    self.assertEqual(metrics["threshold_column"], "roi_floor")
+    self.assertNotIn("gross_margin", metrics)
+    self.assertNotIn("profit", metrics)
+
+  def test_optimization_tab_shows_the_budget_and_the_allocated_cost(self):
+    """The columns ``budget`` and ``allocated_cost`` reach the tab."""
+    html, metrics = self._optimization_metrics_of_run({
+        "treatment": "tv_spend",
+        "target_geo": "all",
+        "target_item": "all",
+        "saturation_family": "tanh",
+        "budget_mode": "fixed",
+        "budget": 550000.0,
+        "allocated_cost": 548000.0,
+        "unspent_budget": 2000.0,
+        "marginal_roi_at_optimum": 1.8,
+    })
+    self.assertEqual(metrics["budget"], 550000.0)
+    self.assertEqual(metrics["allocated_cost"], 548000.0)
+    self.assertEqual(metrics["unspent_budget"], 2000.0)
+    self.assertEqual(metrics["marginal_roi_at_optimum"], 1.8)
+    marginal_label = (
+        "Marginal ROI at the optimum (the smallest marginal ROI among the"
+        " funded rows):"
+    )
+    for label in (
+        "Budget:",
+        "Allocated cost:",
+        "Unspent budget:",
+        marginal_label,
+    ):
+      self.assertIn(f"<strong>{label}</strong>", html)
+
+  def test_optimization_tab_gets_the_kpi_and_the_roi_before_and_after(self):
+    """The incremental KPI and the ROI of the metrics file reach the tab."""
+    _, metrics = self._optimization_metrics_of_run({
+        "treatment": "tv_spend",
+        "target_geo": "all",
+        "target_item": "all",
+        "incremental_KPI_tv_spend": 120.0,
+        "roi_tv_spend": 1.2,
+        "optimized_incremental_KPI_tv_spend": 110.0,
+        "optimized_roi_tv_spend": 1.6,
+    })
+
+    self.assertEqual(metrics["inc_kpi"], 120.0)
+    self.assertEqual(metrics["roi"], 1.2)
+    self.assertEqual(metrics["opt_inc_kpi"], 110.0)
+    self.assertEqual(metrics["opt_roi"], 1.6)
+
+  def test_names_with_markup_characters_are_shown_as_named(self):
+    """A name with ``<``, ``&`` or quotes is text everywhere, never markup."""
+    treatment = 'disc<b>ount & "5%"'
+    geo = "</script><script>alert('geo')</script>"
+    outcome = "net 'sales' <EUR>"
+    with tempfile.TemporaryDirectory() as tmp:
+      self._write_run(
+          tmp,
+          {
+              "treatment_cols": [treatment],
+              "outcome_col": outcome,
+              "treatment_types": {treatment: "percentage"},
+              "treatment_spend_cols": {treatment: "cost & co"},
+              "x_cols_list": [["a<b"]],
+              "date_col": "date",
+              "geo_col": "region",
+              "geos": [geo],
+          },
+      )
+      report_path = html_extraction.generate_html_report(tmp)
+      with open(report_path, encoding="utf-8") as f:
+        html = f.read()
+    # The report keeps its one script block and no name became an element.
+    self.assertEqual(html.count("<script>"), 1)
+    self.assertEqual(html.count("</script>"), 1)
+    self.assertNotIn("<b>ount", html)
+    # The header shows the names as they were given.
+    rows = dict(self._header_rows(html))
+    self.assertEqual(rows["Treatment Variable(s)"], treatment)
+    self.assertEqual(rows["Treatment Types"], f"{treatment}: percentage")
+    self.assertEqual(rows["Treatment Spend Col(s)"], f"{treatment}: cost & co")
+    self.assertEqual(rows["Outcome Variable"], outcome)
+    self.assertEqual(rows["X Cols List"], "['a<b']")
+    # The selectors list the geo under its own name.
+    options = [
+        html_lib.unescape(value)
+        for value in re.findall(r"<option value='([^']*)'>", html)
+    ]
+    self.assertIn(f"geo:{geo}", options)
+    # The tab of the treatment: the button opens the element with the id the
+    # tab carries, and the selector hands the treatment name to its handler.
+    tab_id = f"tab_{treatment}_roi_output_007"
+    opened = re.search(
+        r'onclick="openTab\(event, ([^"]*roi_output_007[^"]*)\)"', html
+    ).group(1)
+    self.assertEqual(json.loads(html_lib.unescape(opened)), tab_id)
+    tab_ids = [
+        html_lib.unescape(value)
+        for value in re.findall(r'<div id="([^"]*)" class="tab-content"', html)
+    ]
+    self.assertIn(tab_id, tab_ids)
+    handed = re.search(
+        r'onchange="updateImgOpt007\(([^"]*)\)"', html
+    ).group(1)
+    self.assertEqual(json.loads(html_lib.unescape(handed)), treatment)
+    # The constants of the script read back as the names.
+    embedded = re.search(
+        r"const metadata_outcome_col = (.*);\n", html
+    ).group(1)
+    self.assertEqual(json.loads(embedded), outcome)
+
+  def test_report_script_converts_strings_before_innerhtml(self):
+    """The script writes the strings of the data through ``escHtml``.
+
+    The test has no browser, so it checks that the report carries the rule
+    for the strings that come from the caller's configuration.
+    """
+    html, _ = self._optimization_metrics_of_run({
+        "treatment": "tv_spend",
+        "target_geo": "all",
+        "target_item": "all",
+    })
+    self.assertIn("function escHtml(value)", html)
+    for expression in (
+        "escHtml(m.threshold_column)",
+        "escHtml(m.gross_margin_column)",
+        "escHtml(m.cost_column)",
+        "escHtml(m.other_vars)",
+        "escHtml(fb.phase4_fallback_reason)",
+        "escHtml(data.years[i])",
+        "escHtml(fam)",
+    ):
+      self.assertIn(expression, html)
+
+  def _yearly_matrix_of_run(self, rows):
+    """Renders a run whose ``optimization_yearly_summary.csv`` holds ``rows``.
+
+    Args:
+      rows: The rows of the file, one dict per row.
+
+    Returns:
+      ``(html, matrix)``: the report, and the yearly matrix of the total that
+      the report embeds for its optimization tab.
+    """
+    with tempfile.TemporaryDirectory() as tmp:
+      self._write_run(
+          tmp,
+          {
+              "treatment_cols": ["tv_spend"],
+              "outcome_col": "sales",
+              "treatment_types": {"tv_spend": "spend"},
+              "x_cols_list": [["price"]],
+              "date_col": "date",
+          },
+      )
+      metrics_path = os.path.join(tmp, pipeline_io.OPTIMIZATION_FILE)
+      os.makedirs(os.path.dirname(metrics_path))
+      pd.DataFrame(rows).to_csv(
+          os.path.join(
+              os.path.dirname(metrics_path), "optimization_yearly_summary.csv"
+          ),
+          index=False,
+      )
+      report_path = html_extraction.generate_html_report(tmp)
+      with open(report_path, encoding="utf-8") as f:
+        html = f.read()
+    embedded = re.search(r"const yearlySummaryData = (.*);\n", html).group(1)
+    return html, json.loads(embedded)["main"]["total"]
+
+  def test_yearly_matrix_carries_treatment_and_gross_profit_rows(self):
+    """The yearly summary's optional columns reach the matrix payload."""
+    base = {
+        "treatment": "tv_spend", "dimension": "total", "level": "all",
+        "spend_before": 10.0, "incremental_kpi_before": 30.0,
+        "roi_before": 3.0, "spend_after": 8.0,
+        "incremental_kpi_after": 28.0, "roi_after": 3.5,
+    }
+    html, payload = self._yearly_matrix_of_run([
+        {**base, "year": "2023", "treatment_aggregation": "sum",
+         "treatment_before": 1000.0, "treatment_after": 800.0,
+         "incremental_gross_profit_before": 5.0,
+         "incremental_gross_profit_after": 6.0},
+        {**base, "year": "Total", "treatment_aggregation": "sum",
+         "treatment_before": 1000.0, "treatment_after": 800.0,
+         "incremental_gross_profit_before": 5.0,
+         "incremental_gross_profit_after": 6.0},
+    ])
+    self.assertEqual(payload["treatment_aggregation"], "sum")
+    self.assertEqual(payload["before"][0]["treatment"], 1000.0)
+    self.assertEqual(payload["after"][0]["treatment"], 800.0)
+    self.assertEqual(payload["before"][1]["profit"], 5.0)
+    self.assertEqual(payload["after"][1]["profit"], 6.0)
+    self.assertIn("Treatment (mean weighted by sales)", html)
+    self.assertIn("Incremental gross profit", html)
+
+  def test_yearly_matrix_of_a_spend_run_has_only_spend_kpi_and_roi(self):
+    """Empty optional columns add nothing to the matrix payload."""
+    _, payload = self._yearly_matrix_of_run([{
+        "treatment": "tv_spend", "dimension": "total", "level": "all",
+        "year": "2023",
+        "spend_before": 10.0, "incremental_kpi_before": 30.0,
+        "roi_before": 3.0, "spend_after": 8.0,
+        "incremental_kpi_after": 28.0, "roi_after": 3.5,
+        # A spend treatment without a gross margin: the optional columns of
+        # the file exist and are empty.
+        "treatment_aggregation": None,
+        "treatment_before": None, "treatment_after": None,
+        "incremental_gross_profit_before": None,
+        "incremental_gross_profit_after": None,
+    }])
+
+    self.assertEqual(
+        payload,
+        {
+            "years": ["2023"],
+            "before": [{"spend": 10.0, "kpi": 30.0, "roi": 3.0}],
+            "after": [{"spend": 8.0, "kpi": 28.0, "roi": 3.5}],
+        },
+    )
 
 
 if __name__ == "__main__":

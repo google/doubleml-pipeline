@@ -47,13 +47,15 @@ Formatting rules:
     -   **Fact:** bullets covering outcome KPI, panel dimensions (row count,
         sampling frequency, date period, `geo` and `item` counts), treatments
         (`type`, `spend_column`, `saturation_family`), confounders adjusted for,
-        CATE covariates, Cluster DML keys, and configured `threshold_roi`.
+        CATE covariates, Cluster DML keys, and the ROI threshold of each
+        treatment (with the gross margin when it was derived from one).
 3.  **Overall Treatment Impact**
     -   Per-treatment comparison separating historical spend and treated rows
         (**Fact:**) from `incremental_kpi` (with 95% uncertainty interval),
         `roi_on_spend` (or rescaled `effect_per_unit`), `share_of_outcome`,
-        break-even gross margin (`1 / roi_on_spend` for revenue KPIs), and
-        payback verdict (**Inference:**).
+        break-even gross margin for revenue KPIs (`1 / roi_on_spend` for
+        `spend` / `impressions`, `1 / (1 + roi_on_spend)` for `price` /
+        `percentage`), and payback verdict (**Inference:**).
 4.  **Where It Works (Entity Segments: `geo_col` & `item_col`)**
     -   Breakdown across each configured entity dimension (`geo_col` and
         `item_col`, sorted by `roi_on_spend` for efficiency questions or
@@ -82,10 +84,14 @@ Formatting rules:
         the split descriptive and recommend adding the driver to
         `covariates_for_cate_list`.
 7.  **Budget Optimization (When Available)**
+    -   State the settings in force (`budget_mode`, `threshold_roi_type`,
+        `cost_function`, `threshold_roi`) and what the plan is under them
+        (the table "Reading the Optimization by Its Settings" of the skill).
     -   Summarize `007_optimization/` (overall, by `geo_col` / `item_col`, and
         yearly from `optimization_yearly_summary.csv`): historical vs. optimized
-        spend, row counts shifted (`increased`, `reduced`, `cut_to_zero`),
-        model-implied KPI change (**Inference:**), and optimizer assumptions and
+        cost, row counts shifted (`increased`, `reduced`, `cut_to_zero`, not
+        moved), model-implied KPI change and, with a gross margin, gross
+        profit change (**Inference:**), and optimizer assumptions and
         warnings.
 8.  **Recommended Actions**
     -   Up to five concrete actions (`cut`, `keep`, `reallocate` via optimizer,
