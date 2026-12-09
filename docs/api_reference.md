@@ -31,7 +31,10 @@ parallelization, model selection, and visual reporting.
     available CPU cores. Example: `-1` or `4`.
 -   `covariates_for_cate_list` *(Optional[List[List[str]]])*: Variables to
     estimate Conditional Average Treatment Effects (CATE). Example:
-    `[['geo_region'], ['store_type']]`.
+    `[['geo_region'], ['store_type']]`. The CATE scatter matrix shows the
+    covariates in the order given here, and the CATE equation lists its terms
+    in the order of the CATE model, which follows this order under
+    `'auto_additive'` with numeric covariates.
 -   `cate_structure_list` *(Optional[List[Any]], default=None)*: Specifies the
     CATE functional form per treatment (`'auto_additive'`, a patsy formula, or
     a dict `{'type', 'df', 'degree', 'include_intercept'}`). `None` uses

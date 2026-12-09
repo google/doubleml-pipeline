@@ -15,7 +15,8 @@
 """Tests for the small ``evaluation`` helpers and the step-output writers.
 
 * ``metrics`` (SMAPE, ground-truth metrics), ``selection``
-  (``shortlist_top_models``) and ``runner.DoubleMLPipeline`` (initialization,
+  (``shortlist_top_models``), the column order of ``runner.build_cate_basis``
+  and ``runner.DoubleMLPipeline`` (initialization,
   multi-repetition aggregation and the data object handed to DoubleML with and
   without cluster columns, each with a mocked ``DoubleMLPLR``).
 * ``utils.io.save_step1_outputs`` / ``save_step2_outputs``: the CSVs written
@@ -93,7 +94,32 @@ class SelectionTest(unittest.TestCase):
 
 
 class RunnerTest(unittest.TestCase):
-  """``runner.DoubleMLPipeline``."""
+  """``runner.build_cate_basis`` and ``runner.DoubleMLPipeline``."""
+
+  def test_cate_basis_lists_numeric_covariates_in_the_order_given(self):
+    """The terms of the CATE model follow ``covariates_for_cate``."""
+    rng = np.random.default_rng(0)
+    n = 60
+    frame = pd.DataFrame({
+        "seasonality": rng.normal(size=n),
+        "holiday": (np.arange(n) % 5 == 0).astype(float),
+        "category_sales": rng.normal(size=n),
+        "price": rng.normal(size=n),
+    })
+    basis = runner.build_cate_basis(
+        frame, frame, ["seasonality", "holiday", "price", "category_sales"]
+    )
+    # The intercept, then every covariate in turn: three spline terms for a
+    # continuous covariate, the column itself for a binary one.
+    spline = "bs({}, df=3, degree=2, include_intercept=False)[{}]"
+    self.assertEqual(
+        list(basis.columns),
+        ["Intercept"]
+        + [spline.format("seasonality", i) for i in range(3)]
+        + ["holiday"]
+        + [spline.format("price", i) for i in range(3)]
+        + [spline.format("category_sales", i) for i in range(3)],
+    )
 
   def test_initialization(self):
     """Tests the initialization of DoubleMLPipeline."""

@@ -43,6 +43,7 @@ and the hyperparameter-policy tests in test_hparam_policy.py.
 import contextlib
 import copy
 import io
+import math
 import os
 import re
 import shutil
@@ -312,6 +313,65 @@ class WorkflowTest(unittest.TestCase):
     }
     equation = self.orchestrator.format_cate_equation(coef_dict)
     self.assertEqual(equation, "Constant Effect")
+
+  def test_pooled_cate_coefficients_keep_the_order_of_the_model_terms(self):
+    """The median over the repetitions, term by term in the model's order."""
+    terms = ["Intercept", "seasonality", "holiday", "category_sales", "price"]
+
+    def repetition(coefs, stderr):
+      """The `cate_coef_dict` of one repetition, as the runner writes it."""
+      coef_dict = {}
+      for term, coef in zip(terms, coefs):
+        coef_dict[f"{term}_coef"] = coef
+        coef_dict[f"{term}_pvalue"] = 0.5
+        coef_dict[f"{term}_stderr"] = stderr
+      return coef_dict
+
+    pooled = workflow._pool_cate_coefficients([
+        repetition([1.0, 4.0, -2.0, 0.5, 3.0], 0.3),
+        repetition([2.0, 5.0, -1.0, 0.7, 3.0], 0.4),
+        repetition([6.0, 9.0, -3.0, 0.6, 3.0], 0.5),
+    ])
+    # The statistics table and the equation of the CATE chart read the dict
+    # in its order: the terms must not be shuffled.
+    for suffix in ("_coef", "_stderr", "_pvalue"):
+      self.assertEqual(
+          [key[: -len(suffix)] for key in pooled if key.endswith(suffix)],
+          terms,
+      )
+    self.assertEqual(
+        self.orchestrator.format_cate_equation(pooled),
+        "2.0000 +5.0000 * seasonality -2.0000 * holiday +0.6000 *"
+        " category_sales +3.0000 * price",
+    )
+    # Intercept: coefficients 1, 2, 6 -> median 2.  The variance of a
+    # repetition is stderr**2 + (coef - 2)**2 = 1.09, 0.16, 16.25 -> median
+    # 1.09.  The p-value is the two-sided normal one of 2 / sqrt(1.09).
+    self.assertEqual(pooled["Intercept_coef"], 2.0)
+    self.assertAlmostEqual(pooled["Intercept_stderr"], math.sqrt(1.09))
+    self.assertAlmostEqual(
+        pooled["Intercept_pvalue"],
+        math.erfc(2.0 / math.sqrt(1.09) / math.sqrt(2.0)),
+    )
+
+  def test_cate_chart_covariates_keep_the_order_given(self):
+    """The cells and the legend of the CATE charts follow the argument."""
+    frame = pd.DataFrame({
+        "seasonality": [0.1, 0.5, 0.9, 0.3],
+        "holiday": [0, 1, 0, 0],
+        "category_sales": [10.0, 12.0, 11.0, 15.0],
+        "price": [100.0, 90.0, 95.0, 100.0],
+        "flyer": [1, 1, 0, 0],
+    })
+    # Two treatments; a covariate named twice is listed where it comes first.
+    self.orchestrator.covariates_for_cate_list = [
+        ["seasonality", "holiday", "price"],
+        ["price", "flyer", "category_sales", "holiday"],
+    ]
+    self.assertEqual(
+        self.orchestrator._cate_chart_covariates(frame),
+        (["seasonality", "price", "category_sales"], ["holiday", "flyer"]),
+    )
 
   def test_extract_priors_roi_normal(self):
     """Tests extraction of Normal priors for ROI."""

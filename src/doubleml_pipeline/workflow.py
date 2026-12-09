@@ -305,6 +305,78 @@ def _model_group_label(m_data: Dict[str, Any]) -> str:
   ])
 
 
+def _pool_cate_coefficients(
+    coef_dicts: List[Dict[str, float]],
+) -> Dict[str, float]:
+  """Pools the CATE coefficients of the repetitions of one model group.
+
+  A repetition holds `<term>_coef`, `<term>_pvalue` and `<term>_stderr` for
+  every term of its CATE model, in the order of the terms
+  (`evaluation.runner`).  The pooled coefficient of a term is the median over
+  the repetitions.  Its standard error is the square root of the median of
+  `stderr**2 + (coef - pooled coef)**2`, and its p-value is the two-sided
+  normal p-value of `pooled coef / pooled stderr`.
+
+  Args:
+    coef_dicts: The `cate_coef_dict` of every repetition.
+
+  Returns:
+    The pooled dict.  Its terms keep the order of their first appearance in
+    `coef_dicts`, which is the order of the terms of the CATE model: the CATE
+    equation and the statistics table of the CATE chart, which read this
+    dict, list their terms in the same order in every run.
+  """
+  pooled_cate_coef_dict = {}
+  # A dict keeps the keys in the order of their first appearance; a set would
+  # give an order that changes from run to run.
+  all_keys = list(dict.fromkeys(itertools.chain.from_iterable(coef_dicts)))
+
+  for cov in [str(k)[:-5] for k in all_keys if str(k).endswith("_coef")]:
+    coef_key = f"{cov}_coef"
+    stderr_key = f"{cov}_stderr"
+    pvalue_key = f"{cov}_pvalue"
+
+    coef_vals = []
+    stderr_vals = []
+    for coef_dict in coef_dicts:
+      if coef_key in coef_dict:
+        coef_vals.append(coef_dict[coef_key])
+        stderr_vals.append(coef_dict.get(stderr_key, np.nan))
+
+    if coef_vals:
+      coef_array = np.array(coef_vals, dtype=float)
+
+      # 1. Pool the Coefficients
+      pooled_coef = float(np.nanmedian(coef_array))
+      pooled_cate_coef_dict[coef_key] = pooled_coef
+
+      # 2. Calculate the Robust Pooled Standard Error
+      if not np.all(np.isnan(stderr_vals)):
+        stderr_array = np.array(stderr_vals, dtype=float)
+        variance_array = stderr_array**2 + (coef_array - pooled_coef) ** 2
+        pooled_stderr = float(np.sqrt(np.nanmedian(variance_array)))
+        pooled_cate_coef_dict[stderr_key] = pooled_stderr
+
+        # 3. Recalculate the Pooled P-value
+        if pooled_stderr > 0 and not np.isnan(pooled_stderr):
+          z_score = pooled_coef / pooled_stderr
+          pooled_pvalue = float(stats.norm.sf(np.abs(z_score)) * 2)
+        elif pooled_stderr == 0.0:
+          pooled_pvalue = 0.0
+        else:
+          pooled_pvalue = np.nan
+        pooled_cate_coef_dict[pvalue_key] = pooled_pvalue
+
+  # Handle any remaining keys that were not processed (if any)
+  for key in all_keys:
+    if key in pooled_cate_coef_dict:
+      continue
+    vals = [coef_dict[key] for coef_dict in coef_dicts if key in coef_dict]
+    if vals:
+      pooled_cate_coef_dict[key] = float(np.nanmedian(vals))
+  return pooled_cate_coef_dict
+
+
 # ---------------------------------------------------------------------------
 # The `saturation_config` schema.
 #
@@ -4044,6 +4116,30 @@ class CausalWorkflowOrchestrator:
       res = res[1:].strip()
     return res
 
+  def _cate_chart_covariates(
+      self, df: pd.DataFrame
+  ) -> Tuple[List[str], List[str]]:
+    """Splits the CATE covariates of all treatments for the CATE charts.
+
+    Args:
+      df: A frame that holds the covariates with their raw values.
+
+    Returns:
+      `(continuous, binary)`: the covariates with more than two values (one
+      cell of the scatter matrix each) and the ones with at most two (the
+      groups of the "Binary Covariates" legend).  Both lists keep the order
+      in which `covariates_for_cate_list` names the covariates, so the charts
+      look the same in every run.
+    """
+    covariates = list(
+        dict.fromkeys(
+            itertools.chain.from_iterable(self.covariates_for_cate_list)
+        )
+    )
+    continuous = [c for c in covariates if df[c].nunique() > 2]
+    binary = [c for c in covariates if df[c].nunique() <= 2]
+    return continuous, binary
+
   def extract_priors(
       self,
       df_1a_consolidated: pd.DataFrame,
@@ -5034,58 +5130,13 @@ class CausalWorkflowOrchestrator:
         best_model_data.pop(misleading_key, None)
 
       if "cate_coef_dict" in best_group_results[0]:
-        pooled_cate_coef_dict = {}
-        all_keys = set()
-        for r in best_group_results:
-          if "cate_coef_dict" in r:
-            all_keys.update(r["cate_coef_dict"].keys())
-
-        for cov in [str(k)[:-5] for k in all_keys if str(k).endswith("_coef")]:
-          coef_key = f"{cov}_coef"
-          stderr_key = f"{cov}_stderr"
-          pvalue_key = f"{cov}_pvalue"
-
-          coef_vals = []
-          stderr_vals = []
-          for r in best_group_results:
-            if "cate_coef_dict" in r and coef_key in r["cate_coef_dict"]:
-              coef_vals.append(r["cate_coef_dict"][coef_key])
-              stderr_vals.append(r["cate_coef_dict"].get(stderr_key, np.nan))
-
-          if coef_vals:
-            coef_array = np.array(coef_vals, dtype=float)
-
-            # 1. Pool the Coefficients
-            pooled_coef = float(np.nanmedian(coef_array))
-            pooled_cate_coef_dict[coef_key] = pooled_coef
-
-            # 2. Calculate the Robust Pooled Standard Error
-            if not np.all(np.isnan(stderr_vals)):
-              stderr_array = np.array(stderr_vals, dtype=float)
-              variance_array = stderr_array**2 + (coef_array - pooled_coef) ** 2
-              pooled_stderr = float(np.sqrt(np.nanmedian(variance_array)))
-              pooled_cate_coef_dict[stderr_key] = pooled_stderr
-
-              # 3. Recalculate the Pooled P-value
-              if pooled_stderr > 0 and not np.isnan(pooled_stderr):
-                z_score = pooled_coef / pooled_stderr
-                pooled_pvalue = float(stats.norm.sf(np.abs(z_score)) * 2)
-              elif pooled_stderr == 0.0:
-                pooled_pvalue = 0.0
-              else:
-                pooled_pvalue = np.nan
-              pooled_cate_coef_dict[pvalue_key] = pooled_pvalue
-
-        # Handle any remaining keys that were not processed (if any)
-        for key in all_keys - set(pooled_cate_coef_dict.keys()):
-          vals = [
-              r["cate_coef_dict"][key]
-              for r in best_group_results
-              if "cate_coef_dict" in r and key in r["cate_coef_dict"]
-          ]
-          if vals:
-            pooled_cate_coef_dict[key] = float(np.nanmedian(vals))
-
+        pooled_cate_coef_dict = _pool_cate_coefficients(
+            [
+                r["cate_coef_dict"]
+                for r in best_group_results
+                if "cate_coef_dict" in r
+            ]
+        )
         best_model_data["cate_coef_dict"] = pooled_cate_coef_dict
 
         keys_to_keep = [
@@ -5824,10 +5875,8 @@ class CausalWorkflowOrchestrator:
               consolidated_gt_col,
           )
 
-    all_cate_covs = list(set().union(*self.covariates_for_cate_list))
     # Covariate typing uses the raw-value frame (`df_est`).
-    cont_cols = [c for c in all_cate_covs if df_est[c].nunique() > 2]
-    bin_cols = [c for c in all_cate_covs if df_est[c].nunique() <= 2]
+    cont_cols, bin_cols = self._cate_chart_covariates(df_est)
     print("  ├─ Generating CATE Scatter Matrix...", flush=True)
     cate_matrix = plots.plot_cate_scatter_matrix(
         df_1a_consolidated,
