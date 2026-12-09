@@ -3078,8 +3078,12 @@ The ROI cap `T_t^r` of the saturation-aware optimizer. Because
 `ROI_t(T) = theta_t fbar(T) / T` is strictly decreasing, `ROI_t(T) >= r` is
 the upper bound
 `T <= T_t^r` with `T_t^r = inf` when `r = 0`, `T_t^r = 0` when `theta_t
-fbar'(0) <= r` (or `theta_t <= 0`), and otherwise the unique root of
-`theta_t fbar(T) / T = r`, found by a vectorized bisection. With `t_upper`
+fbar'(0) <= r` (or `theta_t <= 0`), and otherwise the root of
+`theta_t fbar(T) / T = r`, found by a vectorized bisection. The bisection
+returns the lower end of its last interval: the largest `T` it evaluated with
+`ROI_t(T) >= r`, or `0` when no evaluated `T` qualifies (a root below the
+precision of the search). The ROI at the returned cap is therefore never
+below `r`. With `t_upper`
 (normally `T_bar_t`) a unit whose `ROI_t(t_upper) >= r` gets `inf` instead of
 the exact root (the cap does not bind below `t_upper`, so `min(T_bar_t,
 T_t^r)` is unaffected). `tol` and `max_iter` default to `BISECTION_TOL` and
@@ -4428,6 +4432,12 @@ is what makes the per-row KKT allocation exact.
     budget (`r > 0` required). With `'marginal'` this is the largest
     incremental gross profit on `0 <= T_t <= T_bar_t`.
 
+A treatment at or below one billionth of the support cap `T_bar_t` is
+numerical noise: an ROI cap or an allocation that small is set to `0` (the
+`power` family would otherwise give every unit with `theta_t > 0` a positive
+treatment, down to `1e-30` and less). A funded unit is therefore a unit with
+`T_t* > 0`.
+
 `sum_t C_t(T_t*) <= K` and `T_t* <= T_bar_t` always hold. Rows outside the
 target set keep their pre-optimization values in the `optimized_*` columns.
 A threshold and its gross margin are the same number in two forms
@@ -4575,8 +4585,9 @@ handed to the solver: `K` or `K_+`), `allocated_cost` (the money the
 allocation costs, `sum_t C_t(T_t*)`), `unspent_budget` (`K` minus
 `allocated_cost`),
 `marginal_roi_at_optimum` (the smallest marginal ROI among the funded units
-of the allocation, i.e. the return of the last unit of cost on the unit where
-that return is lowest; `NaN` under `roi_target` and when no unit is funded),
+of the allocation, the units with `T_t* > 0`, i.e. the return of the last
+unit of cost on the unit where that return is lowest; `NaN` under
+`roi_target` and when no unit is funded),
 `t_bar`, `t_roi_cap` (`T_t^r` of `threshold_roi_type`;
 `inf` where the threshold does not bind), `t_bar_eff` (`min(T_bar_t,
 T_t^r)`), `negative_roi` (`Z_0`), `capped_by_roi`, `capped_by_support` (units

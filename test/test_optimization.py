@@ -921,12 +921,13 @@ class SolverPropertiesTest(unittest.TestCase):
     self.assertAlmostEqual(res.budget_k_prime, 2.0)
     self.assertAlmostEqual(res.allocated_cost, 2.0, places=7)
 
-  def test_a_treatment_next_to_zero_is_not_funded(self):
-    """``marginal_roi_at_optimum`` ignores a unit whose treatment is noise.
+  def test_a_treatment_next_to_zero_becomes_zero(self):
+    """A treatment that is numerical noise is no treatment.
 
     The ``power`` family gives every unit with a positive effect a positive
-    treatment.  The third unit has an effect of almost 0, so its treatment is
-    far below one billionth of its support cap: it does not count as funded.
+    treatment.  The third unit has an effect of almost 0: the budget gives it
+    a treatment far below one billionth of its support cap, which the
+    allocator sets to 0.  The unit is not funded.
     """
     theta = np.array([40.0, 30.0, 1e-9])
     t_actual = np.array([2.0, 2.0, 2.0])
@@ -940,8 +941,8 @@ class SolverPropertiesTest(unittest.TestCase):
             budget_reallocate=True, threshold_roi_type=roi_type,
             treatment_type="spend",
         )
-        self.assertGreater(res.allocation[2], 0.0)
-        self.assertLess(res.allocation[2], 1e-9 * t_bar[2])
+        self.assertEqual(res.allocation[2], 0.0)
+        np.testing.assert_allclose(res.allocation, [4.0, 2.0, 0.0], atol=1e-8)
         mroi = theta * saturation.normalized_derivative(
             res.allocation, "power", 0.9, _T_REF
         )
@@ -951,6 +952,74 @@ class SolverPropertiesTest(unittest.TestCase):
         # The threshold of a unit is well below what its last unit of cost
         # earns: the budget binds before any threshold does.
         self.assertGreater(res.marginal_roi_at_optimum, float(r.max()))
+
+  def test_roi_cap_keeps_the_roi_at_or_above_the_threshold(self):
+    """The ROI at the cap is not below ``r``; just above the cap it is."""
+    rng = np.random.default_rng(3)
+    r = 0.6
+    for family, alpha in _FAMILIES:
+      with self.subTest(family=family):
+        theta, _, t_bar = _random_problem(rng)
+        theta = np.abs(theta)
+        cap = saturation.roi_cap(
+            family, alpha, theta, r, t_ref=_T_REF, t_upper=t_bar
+        )
+        binds = np.isfinite(cap) & (cap > 0.0)
+        self.assertGreater(int(binds.sum()), 5)
+        at_cap = cap[binds]
+        roi_at_cap = (
+            theta[binds]
+            * saturation.normalized_saturation(at_cap, family, alpha, _T_REF)
+            / at_cap
+        )
+        # 1e-15: the last place of rounding (the search evaluated the curve
+        # on other arrays than this test does).
+        self.assertTrue(np.all(roi_at_cap >= r * (1 - 1e-15)), roi_at_cap)
+        above = at_cap + 1e-9
+        roi_above = (
+            theta[binds]
+            * saturation.normalized_saturation(above, family, alpha, _T_REF)
+            / above
+        )
+        self.assertTrue(np.all(roi_above < r), roi_above)
+
+  def test_power_unit_far_below_its_threshold_gets_no_treatment(self):
+    """A ``power`` unit whose ROI is far below its threshold gets exactly 0.
+
+    The ROI of the ``power`` family grows without bound as the treatment falls
+    to 0, so every unit has a positive treatment at which its ROI equals the
+    threshold.  For the first unit (a discount whose ROI is 0.008 at its
+    actual treatment, against a threshold of 1.2222) that treatment is
+    1.1e-43: no treatment.  The second unit is capped where its ROI falls to
+    the threshold, at 1.13036.
+    """
+    theta = np.array([2588.8, 746768.0])
+    unit_cost = np.array([28643.0, 58482.0])
+    t_actual = np.array([5.84, 6.19])
+    t_bar = np.array([11.98, 10.84])
+    settings = (
+        ("roi_target", True),
+        # Two steps: the budget gives the first unit 9e-43, then the cut.
+        ("fixed", False),
+        ("fixed", True),
+    )
+    for budget_mode, budget_reallocate in settings:
+      with self.subTest(budget_mode=budget_mode, reallocate=budget_reallocate):
+        res = optimization.allocate_saturation_budget(
+            "power", 0.95, theta, t_actual, t_bar, threshold_roi=1.2222,
+            t_ref=11.745, budget_mode=budget_mode,
+            budget_reallocate=budget_reallocate, unit_cost=unit_cost,
+        )
+        self.assertEqual(res.t_roi_cap[0], 0.0)
+        self.assertEqual(res.allocation[0], 0.0)
+        self.assertAlmostEqual(res.allocation[1], 1.13036, places=5)
+        roi = (
+            theta[1]
+            * (res.allocation[1] / 11.745) ** 0.95
+            / (unit_cost[1] * res.allocation[1])
+        )
+        self.assertGreaterEqual(roi, 1.2222 * (1 - 1e-12))
+        self.assertEqual(res.n_units_capped_by_roi, 2)
 
 
 class WorkedExampleTest(unittest.TestCase):

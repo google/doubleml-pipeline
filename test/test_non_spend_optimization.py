@@ -630,6 +630,31 @@ class SalesCoupledCostTest(unittest.TestCase):
         self.assertTrue(np.all(roi[funded] >= r * (1 - 1e-9)))
         self.assertGreaterEqual(res.unspent_budget, -1e-9)
 
+  def test_a_treatment_next_to_zero_becomes_zero(self):
+    """A treatment at or below one billionth of the support cap is set to 0.
+
+    Two units of a discount rate under a budget of a tenth of the actual
+    cost.  The ``power`` family gives the second unit, whose effect is 9,000
+    times smaller, a positive treatment: 1.4e-10, which is 2.8e-10 of its
+    support cap.  That is no treatment.
+    """
+    theta = np.array([900.0, 0.1])
+    t_bar = np.array([0.5, 0.5])
+    base_sales = np.array([100.0, 100.0])
+    for roi_type in ("average", "marginal"):
+      with self.subTest(threshold_roi_type=roi_type):
+        res = optimization.allocate_sales_coupled_budget(
+            "power", 0.6, theta, t_bar, base_sales, np.ones(2),
+            np.array([40.0, 40.0]), _RATE_T_REF, threshold_roi=0.5,
+            budget_mode="fixed", budget_increment=-0.9,
+            threshold_roi_type=roi_type,
+        )
+        self.assertEqual(res.allocation[1], 0.0)
+        self.assertEqual(res.cost[1], 0.0)
+        self.assertAlmostEqual(res.allocation[0], 0.025539, places=6)
+        self.assertAlmostEqual(res.marginal_roi_at_optimum, 10.7676, places=4)
+        self.assertLessEqual(res.allocated_cost, res.budget_k)
+
   def test_fixed_marginal_with_a_threshold_per_unit(self):
     """Thresholds per unit under a budget: the KKT point of the gross profit."""
     rng = np.random.default_rng(27)

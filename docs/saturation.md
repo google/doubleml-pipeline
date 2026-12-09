@@ -408,7 +408,10 @@ the default, and of `theta_t fbar'(T) = r` under `"marginal"`; `0` when
 `theta_t fbar'(0) <= r`; `inf` when `r = 0`; with a threshold column or a
 gross margin column `r` is the threshold `r_t` of the unit),
 `T_bar_t^eff = min(T_bar_t, T_t^r)`; units with `theta_t <= 0`
-receive `0`. `T_t*(mu) = clip((fbar')^-1(mu / theta_t), 0, T_bar_t^eff)` with
+receive `0`. A treatment at or below one billionth of `T_bar_t` is numerical
+noise: an ROI cap or an allocation that small is set to `0` (under `power`
+every unit with `theta_t > 0` would otherwise get a positive treatment).
+`T_t*(mu) = clip((fbar')^-1(mu / theta_t), 0, T_bar_t^eff)` with
 the closed forms of all four families and a single bisection on `mu` so that
 `sum_t T_t*(mu) = K'` (no bisection when the caps absorb the budget: every
 unit then sits at its cap). The former

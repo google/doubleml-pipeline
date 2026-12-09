@@ -1530,8 +1530,11 @@ def roi_cap(
   * ``T_t^r = inf`` when ``r = 0`` (no constraint),
   * ``T_t^r = 0`` when ``theta_t fbar'(0) <= r`` (even the first unit of
     spend is below the threshold),
-  * otherwise ``T_t^r`` = the unique root of ``theta_t fbar(T) / T = r``,
-    found by (vectorized) bisection.
+  * otherwise the root of ``theta_t fbar(T) / T = r``, found by (vectorized)
+    bisection.  The search returns the lower end of its last interval: the
+    largest ``T`` it evaluated with ``ROI_t(T) >= r``, or ``0`` when no
+    evaluated ``T`` qualifies (a root below the precision of the search).  The
+    ROI at the returned cap is therefore never below ``r``.
 
   Args:
     family: One of ``SUPPORTED_FAMILIES``.
@@ -1623,7 +1626,10 @@ def roi_cap(
     hi = np.where(above, hi, mid)
     if np.all(hi - lo <= tol * np.maximum(hi, 1.0)):
       break
-  out[idx] = 0.5 * (lo + hi)
+  # `lo` is a treatment whose ROI was evaluated and is >= r, or 0.  The
+  # midpoint of the last interval was never evaluated: for a unit whose root
+  # is below the precision of the search, the ROI there is below r.
+  out[idx] = lo
   return out
 
 

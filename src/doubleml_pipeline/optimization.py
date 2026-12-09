@@ -1643,10 +1643,25 @@ COST_FORMULA_TOLERANCE = 1e-6
 # A treatment at or below this share of the support cap of its unit is no
 # treatment: next to 0 a treatment is numerical noise (the `power` family
 # gives every unit with a positive effect a positive treatment, which can be
-# as small as 1e-30).  The sales-coupled allocator sets such a treatment to 0
-# (see `_largest_at_or_above`), and `marginal_roi_at_optimum` does not count
-# its unit as funded (see `_allocation_result`).
+# as small as 1e-30).  Both allocators set such a treatment to 0
+# (`_without_noise`), so a funded unit is a unit with a treatment above 0.
 _ZERO_SHARE = 1e-9
+
+
+def _without_noise(treatment: np.ndarray, t_bar: np.ndarray) -> np.ndarray:
+  """Sets a treatment at or below ``_ZERO_SHARE`` of its support cap to 0.
+
+  Args:
+    treatment: A treatment per unit: an allocation, or an ROI cap (``inf``,
+      the cap of a unit the threshold does not bind, stays ``inf``).
+    t_bar: The support caps ``T_bar_t`` (or the right end of the interval a
+      treatment was searched in).
+
+  Returns:
+    ``treatment`` with every value at or below ``_ZERO_SHARE * t_bar`` set to
+    exactly 0.
+  """
+  return np.where(treatment <= _ZERO_SHARE * t_bar, 0.0, treatment)
 
 
 @dataclasses.dataclass
@@ -1665,8 +1680,9 @@ class SaturationAllocation:
     marginal_roi_at_optimum: The smallest marginal ROI among the funded units
       of the allocation, i.e. the return of the last unit of cost on the unit
       where that return is lowest; NaN under ``roi_target`` and when no unit
-      is funded.  A unit is funded when its treatment is above one billionth
-      (``_ZERO_SHARE``) of its support cap.
+      is funded.  A unit is funded when its treatment is above 0; the
+      allocators set a treatment at or below one billionth (``_ZERO_SHARE``)
+      of the support cap to 0.
     t_bar: The support caps ``T_bar_t``.
     t_roi_cap: The ROI caps ``T_t^r`` of ``threshold_roi_type`` (``inf`` where
       the threshold does not bind).
@@ -1835,10 +1851,9 @@ def _allocation_result(
       & (allocation >= t_bar - _CAP_TOL * np.maximum(t_bar, 1.0))
   )
   # The marginal ROI at the optimum is read from the allocation itself, over
-  # the funded units.  A treatment at or below _ZERO_SHARE of the support cap
-  # is no treatment; its marginal ROI must not be read (the derivative of the
-  # `power` family is evaluated at max(T, 1e-12)).
-  funded = (~negative) & (allocation > _ZERO_SHARE * t_bar)
+  # the funded units: the units with a treatment (the allocators have set a
+  # treatment at or below _ZERO_SHARE of the support cap to 0).
+  funded = (~negative) & (allocation > 0.0)
   marginal_roi_at_optimum = float("nan")
   if marginal_roi is not None and np.any(funded):
     marginal_roi_at_optimum = float(np.min(marginal_roi[funded]))
@@ -1971,6 +1986,11 @@ def allocate_saturation_budget(
 
   In every mode ``sum_t T_t* <= K`` (fixed) and ``T_t* <= T_bar_t`` hold.
 
+  A treatment at or below one billionth of the support cap (``_ZERO_SHARE``)
+  is numerical noise: an ROI cap or an allocation that small is set to 0 (the
+  ``power`` family would otherwise give every unit with ``theta_t > 0`` a
+  positive treatment).  Every unit with ``T_t* > 0`` is therefore funded.
+
   With ``unit_cost`` (the cost function ``"fixed_unit_cost"``: the treatment
   of unit ``t`` costs ``C_t(T) = c_t T``) the ROI of a unit is ``theta_t
   fbar(T) / (c_t T)``, its marginal ROI ``theta_t fbar'(T) / c_t``, and the
@@ -2048,7 +2068,7 @@ def allocate_saturation_budget(
         t_ref=t_ref, t_upper=t_bar_arr,
     )
     t_roi = np.where(binding, t_roi, np.inf)
-  t_roi = np.where(negative, 0.0, t_roi)
+  t_roi = _without_noise(np.where(negative, 0.0, t_roi), t_bar_arr)
   t_bar_eff = np.minimum(t_bar_arr, t_roi)
 
   marginal_roi = None
@@ -2084,7 +2104,7 @@ def allocate_saturation_budget(
           ).allocation,
           t_roi,
       )
-    allocation = np.where(negative, 0.0, allocation)
+    allocation = _without_noise(np.where(negative, 0.0, allocation), t_bar_arr)
     # Never exceed the caps or the budget (numerical safety only).
     allocation = np.minimum(allocation, t_bar_arr)
     total = float(_money(allocation).sum())
@@ -2217,8 +2237,7 @@ def _largest_at_or_above(
   # that qualifies nowhere can end the bisection at a T that is a tiny share
   # of its interval.  An end at or below _ZERO_SHARE of the interval is no
   # treatment: it is set to exactly 0.
-  point = np.where(point <= _ZERO_SHARE * upper, 0.0, point)
-  return point, ~whole
+  return _without_noise(point, upper), ~whole
 
 
 def allocate_sales_coupled_budget(
@@ -2424,6 +2443,9 @@ def allocate_sales_coupled_budget(
       # "average" without reallocation: cut only, no redistribution.
       allocation = np.minimum(_solve(budget_k_prime, t_bar_arr), t_roi)
     allocation = np.minimum(np.where(negative, 0.0, allocation), t_bar_arr)
+    # A search over [0, cap_t] drops what is noise for its interval; drop
+    # what is noise for the support cap as well.
+    allocation = _without_noise(allocation, t_bar_arr)
     unspent = budget_k - float(_cost_of(allocation).sum())
     marginal_roi = model.marginal_roi(allocation)
   cost = _cost_of(allocation)
