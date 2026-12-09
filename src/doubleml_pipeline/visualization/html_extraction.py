@@ -928,6 +928,8 @@ def generate_html_report(output_dir: str) -> str | None:
             ("allocated_cost", "allocated_cost"),
             ("unspent_budget", "unspent_budget"),
             ("marginal_roi_at_optimum", "marginal_roi_at_optimum"),
+            ("marginal_roi_min", "marginal_roi_at_optimum_min"),
+            ("marginal_roi_max", "marginal_roi_at_optimum_max"),
             ("n_units_excluded_negative_roi", "n_units_excluded_negative_roi"),
             ("n_units_capped_by_roi", "n_units_capped_by_roi"),
             # Allocation scope, support cap and the stated premise.
@@ -1723,7 +1725,12 @@ def generate_html_report(output_dir: str) -> str | None:
                         html += "<br><strong>Unspent budget:</strong> " + fmtOpt(m.unspent_budget);
                     }}
                     if (m.marginal_roi_at_optimum !== undefined) {{
-                        html += "<br><strong>Marginal ROI at the optimum (the smallest marginal ROI among the funded rows):</strong> " + fmtOpt(m.marginal_roi_at_optimum);
+                        var marginalText = fmtOpt(m.marginal_roi_at_optimum);
+                        // The range, when the selection spans KKT problems whose values differ as shown.
+                        if (m.marginal_roi_min !== undefined && m.marginal_roi_max !== undefined && fmtOpt(m.marginal_roi_min) !== fmtOpt(m.marginal_roi_max)) {{
+                            marginalText = "one value per KKT problem, median " + marginalText + " (" + fmtOpt(m.marginal_roi_min) + " to " + fmtOpt(m.marginal_roi_max) + ")";
+                        }}
+                        html += "<br><strong>Marginal ROI at the optimum (the smallest marginal ROI among the funded rows):</strong> " + marginalText;
                     }}
                     if (m.n_units_excluded_negative_roi !== undefined) {{
                         html += "<br><strong>Units excluded (negative ROI):</strong> " + escHtml(m.n_units_excluded_negative_roi);
@@ -1738,7 +1745,11 @@ def generate_html_report(output_dir: str) -> str | None:
                         html += "<br><strong>Support cap quantile (cap_quantile):</strong> " + fmtOpt(m.cap_quantile) + " (1 = cell maximum; T_bar_t = max(Q_q(geo x item cell, T&gt;0), actual))";
                     }}
                     if (m.reallocate_within !== undefined) {{
-                        html += "<br><strong>Reallocation scope (reallocate_within):</strong> " + escHtml(m.reallocate_within) + (m.reallocate_within === "date" ? " (one KKT problem per date; no cross-day movement)" : " (one KKT problem; the budget moves across days, geos and items)");
+                        var scopeNote = " (one KKT problem; the budget moves across days, geos and items)";
+                        if (m.reallocate_within === "date" || m.reallocate_within === "geo" || m.reallocate_within === "item") {{
+                            scopeNote = " (one KKT problem per " + m.reallocate_within + "; no budget moves between two " + m.reallocate_within + "s)";
+                        }}
+                        html += "<br><strong>Reallocation scope (reallocate_within):</strong> " + escHtml(m.reallocate_within) + scopeNote;
                     }}
                     if (m.assumptions !== undefined) {{
                         html += "<br><strong>Premise:</strong> " + escHtml(m.assumptions) + " &mdash; the response of a unit (geo x item x date row) depends on that row's treatment only; no carryover / adstock is modelled. Interpret the allocation at the geo x item x period level rather than day by day.";

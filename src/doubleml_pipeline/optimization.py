@@ -1600,10 +1600,12 @@ THRESHOLD_ROI_TYPES = ("average", "marginal")
 DEFAULT_CAP_QUANTILE = 1.0
 
 # The enumerated values of saturation_config['optimization']
-# ['reallocate_within']: "all" = one KKT problem over every allocation unit
-# (spend moves across days, geos and items); "date" = one KKT problem per
-# date with the per-date budget (no cross-day movement).
-REALLOCATE_WITHIN = ("all", "date")
+# ['reallocate_within']: the rows that share one budget.  "all" = one KKT
+# problem over every allocation unit (spend moves across days, geos and
+# items); "date" / "geo" / "item" = one KKT problem per date / geo / item,
+# each with the budget of its own units (no budget moves between two dates /
+# geos / items).
+REALLOCATE_WITHIN = ("all", "date", "geo", "item")
 
 # Tolerance used to decide whether an allocation sits on its ROI cap.
 _CAP_TOL = 1e-9
@@ -2773,27 +2775,64 @@ def _treatment_cost(
   )
 
 
-def _allocation_groups(
-    scope: str, unit_idx: np.ndarray, dates: pd.Series
-) -> List[np.ndarray]:
-  """The allocation units of every KKT problem, as positions in the frame.
-
-  One problem over all units (``"all"``), or one per date (``"date"``; the
-  per-date budget ``K_d = (1 + b) sum_{t in d} C_t^actual`` keeps each day's
-  total fixed).  Rows without a date form one group of their own.
+def _scope_keys(
+    scope: str,
+    df_work: pd.DataFrame,
+    dates: pd.Series,
+    geo_col: Optional[str],
+    item_col: Optional[str],
+) -> Optional[pd.Series]:
+  """The value by which ``reallocate_within`` groups the rows of the frame.
 
   Args:
     scope: One of ``REALLOCATE_WITHIN``.
+    df_work: The frame.
+    dates: The date of every row.
+    geo_col: The geo column.
+    item_col: The item column.
+
+  Returns:
+    The date, the geo or the item of every row; ``None`` for ``"all"``.
+
+  Raises:
+    ValueError: For ``"geo"`` / ``"item"`` without that column in the frame.
+  """
+  if scope == "all":
+    return None
+  if scope == "date":
+    return dates
+  column = geo_col if scope == "geo" else item_col
+  if not column or column not in df_work.columns:
+    raise ValueError(
+        f"reallocate_within='{scope}' needs {scope}_col, the column that"
+        f" holds the {scope} of every row."
+    )
+  return df_work[column]
+
+
+def _allocation_groups(
+    unit_idx: np.ndarray, keys: Optional[pd.Series]
+) -> List[np.ndarray]:
+  """The allocation units of every KKT problem, as positions in the frame.
+
+  One problem over all units, or one per value of ``keys`` (the date, the geo
+  or the item of the rows).  The budget of a problem is built from the cost
+  of its own units, ``K_g = (1 + b) sum_{t in g} C_t^actual``, so no budget
+  moves between two values.  Rows without a value form one group of their
+  own.
+
+  Args:
     unit_idx: The positions of the allocation units.
-    dates: The date of every row of the frame.
+    keys: The value of every row of the frame that ``reallocate_within``
+      groups by (:func:`_scope_keys`), or ``None`` for one problem.
 
   Returns:
     One array of positions per KKT problem.
   """
-  if scope == "date" and unit_idx.size:
-    date_codes, _ = pd.factorize(dates.iloc[unit_idx].astype(str))
-    return [unit_idx[date_codes == c] for c in np.unique(date_codes)]
-  return [unit_idx]
+  if keys is None or not unit_idx.size:
+    return [unit_idx]
+  codes, _ = pd.factorize(keys.iloc[unit_idx].astype(str))
+  return [unit_idx[codes == c] for c in np.unique(codes)]
 
 
 def _allocate_group(
@@ -2844,7 +2883,7 @@ def _allocate_group(
 
 
 def _allocate_units(
-    run: _SaturationRun, dates: pd.Series
+    run: _SaturationRun, keys: Optional[pd.Series]
 ) -> Tuple[
     np.ndarray, np.ndarray, List[Tuple[np.ndarray, SaturationAllocation]]
 ]:
@@ -2852,7 +2891,8 @@ def _allocate_units(
 
   Args:
     run: The optimization.
-    dates: The date of every row of the frame.
+    keys: The value of every row that ``reallocate_within`` groups by
+      (:func:`_scope_keys`), or ``None`` for one problem.
 
   Returns:
     ``(t_opt, cost_opt, group_results)``: the treatment and the cost of every
@@ -2862,9 +2902,7 @@ def _allocate_units(
   t_opt = run.t_actual.copy()
   cost_opt = run.cost.actual.copy()
   group_results: List[Tuple[np.ndarray, SaturationAllocation]] = []
-  groups = _allocation_groups(
-      run.reallocate_within, np.flatnonzero(run.cost.is_unit), dates
-  )
+  groups = _allocation_groups(np.flatnonzero(run.cost.is_unit), keys)
   for group_idx in groups:
     if not (group_idx.size and np.any(run.t_bar[group_idx] > 0)):
       continue
@@ -2940,19 +2978,16 @@ def _metrics_rows(
     unit_frame.loc[rows, "negative"] = group_result.negative_roi
     unit_frame.loc[rows, "capped"] = group_result.capped_by_roi
     unit_frame.loc[rows, "at_support_cap"] = group_result.capped_by_support
-  # The marginal ROI at the optimum (the smallest one among the funded units
-  # of a solve): one value under "all"; one per date under "date" (reported
-  # as the median with its min / max; NaN under roi_target).
-  marginal_values = np.asarray(
+  # The marginal ROI at the optimum of every solve (the smallest one among
+  # its funded units; NaN under roi_target), and the solve that allocates
+  # every row (-1: a row that is no unit of a solve).  A row of the metrics
+  # reports the solves of its own units: their median with the min / max.
+  solve_marginal = np.asarray(
       [r.marginal_roi_at_optimum for _, r in group_results], dtype=float
   )
-  marginal_values = marginal_values[np.isfinite(marginal_values)]
-  if marginal_values.size:
-    marginal_median = float(np.median(marginal_values))
-    marginal_min = float(marginal_values.min())
-    marginal_max = float(marginal_values.max())
-  else:
-    marginal_median = marginal_min = marginal_max = float("nan")
+  solve_of_row = np.full(len(df_work), -1)
+  for solve, (group_idx, _) in enumerate(group_results):
+    solve_of_row[group_idx] = solve
   b_inc = float(run.budget_increment) if mode == "fixed" else None
   b_realloc = bool(run.budget_reallocate) if mode == "fixed" else None
   # The money the budget is built from and the money the allocation costs,
@@ -3017,6 +3052,9 @@ def _metrics_rows(
           run.treatment_type,
           threshold_record,
       )
+      sub_solves = np.unique(solve_of_row[sub_pos])
+      sub_marginal = solve_marginal[sub_solves[sub_solves >= 0]]
+      sub_marginal = sub_marginal[np.isfinite(sub_marginal)]
 
       row = {
           "treatment": treatment,
@@ -3060,10 +3098,11 @@ def _metrics_rows(
           # Optimization statistics.  budget / allocated_cost /
           # unspent_budget and the unit counts are aggregated over the units
           # of this row (so a geo row may show a negative unspent_budget when
-          # budget was reallocated INTO the geo); budget_mode, the scope and
-          # the marginal ROI at the optimum are properties of the whole
-          # problem (one value per date under reallocate_within = "date":
-          # median with min / max).  budget and
+          # budget was reallocated INTO the geo); the marginal ROI at the
+          # optimum is that of the solves that allocate the units of this row
+          # (one solve under reallocate_within = "all"; otherwise one per
+          # date / geo / item: median with min / max); budget_mode and the
+          # scope are properties of the whole problem.  budget and
           # allocated_cost are in money (the cost of the allocation units);
           # budget is empty under budget_mode = "roi_target".
           "budget_mode": mode,
@@ -3082,13 +3121,13 @@ def _metrics_rows(
               else float(budget_sub - allocated_cost_sub)
           ),
           "marginal_roi_at_optimum": (
-              None if not np.isfinite(marginal_median) else marginal_median
+              float(np.median(sub_marginal)) if sub_marginal.size else None
           ),
           "marginal_roi_at_optimum_min": (
-              None if not np.isfinite(marginal_min) else marginal_min
+              float(sub_marginal.min()) if sub_marginal.size else None
           ),
           "marginal_roi_at_optimum_max": (
-              None if not np.isfinite(marginal_max) else marginal_max
+              float(sub_marginal.max()) if sub_marginal.size else None
           ),
           "n_units": int(sub_units["is_unit"].sum()),
           "n_units_excluded_negative_roi": int(sub_units["negative"].sum()),
@@ -3173,10 +3212,12 @@ def optimize_saturation(
   ``T_t^r`` on the ROI of the unit or on its marginal ROI
   (``threshold_roi_type``); the problem is solved in one KKT pass by
   :func:`allocate_saturation_budget` (``reallocate_within = "all"``) or in
-  one KKT pass per date with the per-date budget ``K_d = (1 + b) sum_{t in d}
-  T_t^actual`` (``reallocate_within = "date"``: spend moves across geos and
-  items within a day but never across days).  Rows outside the target set
-  keep their pre-optimization values in the ``optimized_*`` columns.
+  one KKT pass per date, per geo or per item, each with the budget of its own
+  units, ``K_g = (1 + b) sum_{t in g} C_t^actual`` (``reallocate_within =
+  "date"``: spend moves across geos and items within a day but never across
+  days; ``"geo"`` / ``"item"``: it moves within a geo / an item but never
+  between two).  Rows outside the target set keep their pre-optimization
+  values in the ``optimized_*`` columns.
 
   Carryover (adstock) is NOT modelled: the response of a row depends on that
   row's spend only, which is what lets the KKT problem separate across units.
@@ -3227,8 +3268,9 @@ def optimize_saturation(
       T_t^actual)`` (``optimization.cap_quantile``; default 1.0 = cell
       maximum).
     reallocate_within: ``"all"`` (default: one KKT problem over all units) |
-      ``"date"`` (one KKT problem per date with the per-date budget; no
-      cross-day movement).  ``optimization.reallocate_within``.
+      ``"date"`` | ``"geo"`` | ``"item"`` (one KKT problem per date / geo /
+      item with the budget of its own units; no budget moves between two
+      dates / geos / items).  ``optimization.reallocate_within``.
     threshold_roi_type: ``"average"`` (default: the ROI of every unit is
       ``>= r``) | ``"marginal"`` (the marginal ROI of every unit is ``>= r``);
       see :func:`allocate_saturation_budget`.
@@ -3259,9 +3301,10 @@ def optimize_saturation(
   Raises:
     ValueError: On an unknown ``budget_mode`` / ``reallocate_within`` /
       ``threshold_roi_type`` / ``cost_function``, a ``cap_quantile`` outside
-      ``(0, 1]``, a cost function other than ``"treatment"`` without the
-      cost column ``treatment_amt`` in the frame, or ``"sales_coupled"``
-      without ``t_ref`` or ``sales_col``.
+      ``(0, 1]``, ``reallocate_within`` of ``"geo"`` / ``"item"`` without
+      ``geo_col`` / ``item_col`` in the frame, a cost function other than
+      ``"treatment"`` without the cost column ``treatment_amt`` in the frame,
+      or ``"sales_coupled"`` without ``t_ref`` or ``sales_col``.
   """
   other_cost_variables = list(other_cost_variables or [])
   date_col = kwargs.get("date_col", "Date")
@@ -3293,6 +3336,7 @@ def optimize_saturation(
   dates, start_date, end_date, in_scope = _optimization_scope(
       df_work, date_col, periods, opt_geos, opt_items, geo_col, item_col
   )
+  scope_keys = _scope_keys(scope, df_work, dates, geo_col, item_col)
 
   t_actual = (
       pd.to_numeric(df_work[treatment], errors="coerce")
@@ -3388,7 +3432,7 @@ def optimize_saturation(
   )
 
   # ---- The allocation -------------------------------------------------
-  t_opt, cost_opt, group_results = _allocate_units(run, dates)
+  t_opt, cost_opt, group_results = _allocate_units(run, scope_keys)
 
   # `f` is reported on the SAME scale Phases 1-3 used, i.e.
   # fbar(T/c; alpha, T_ref) or, without t_ref, f(T/c; alpha).

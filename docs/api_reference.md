@@ -411,7 +411,7 @@ Family default bounds (manual mode): `'power'` -> `(0.05, 0.95)`; `'exp'`,
 | `budget_increment` | `float` | `0.0` | `fixed` only. `>= -1`. |
 | `budget_reallocate` | `bool` | `True` | `fixed` only. `True` (default): `K' = K`, one solve with the effective caps `min(T_bar_t, T_t^r)` -- the spend of negative-ROI units and the amount removed by the ROI cap are redistributed. `False`: `K' = K_+` (negative-ROI spend removed). Under `'average'`: one solve with the caps `T_bar_t`, then `T_t* = min(T_t^(1), T_t^r)` without redistribution (`unspent_budget`). Under `'marginal'`: the same single solve as with `True`, within `K_+` (every funded unit keeps a marginal ROI of `r` or more, so nothing is cut afterwards). |
 | `cap_quantile` | `float` | `1.0` (`optimization.DEFAULT_CAP_QUANTILE`) | Support cap `T_bar_t = max(Q_q(cell_t), T_t^actual)`: the `q`-quantile of the positive actual treatment within the unit's geo × item cell, floored at the unit's own actual value; `1.0` is the cell maximum. Must lie in `(0, 1]` (`ValueError` otherwise). |
-| `reallocate_within` | `str` | `'all'` | `'all'`: one KKT problem over all allocation units (spend moves across days, geos and items). `'date'`: one KKT problem per date with the per-date budget (no cross-day movement). Other values raise `ValueError` (`optimization.REALLOCATE_WITHIN`). |
+| `reallocate_within` | `str` | `'all'` | The rows that share one budget. `'all'`: one KKT problem over all allocation units (spend moves across days, geos and items). `'date'`, `'geo'` or `'item'`: one KKT problem per date, per geo or per item with the budget of its own units (no budget moves between two dates, geos or items). `'geo'` without `geo_col` and `'item'` without `item_col` raise `ValueError`, as do other values (`optimization.REALLOCATE_WITHIN`). |
 
 ##### Example 1: minimal
 
@@ -533,7 +533,7 @@ orch = CausalWorkflowOrchestrator(
             'budget_increment': 0.10,    # +10% budget (fixed only)
             'budget_reallocate': False,  # fixed only
             'cap_quantile': 1.0,         # default; support cap = cell maximum
-            'reallocate_within': 'all',  # default; 'all' | 'date'
+            'reallocate_within': 'all',  # default; or 'date', 'geo', 'item'
         },
     },
     # Optional scope of the allocation units (None = all).
@@ -4341,7 +4341,7 @@ gives it; `1 / (1 + r)` for `'price'` / `'percentage'`).
     `optimization.threshold_roi_type`.
 -   `DEFAULT_CAP_QUANTILE = 1.0`: default of `optimization.cap_quantile`
     (the support cap is the cell maximum).
--   `REALLOCATE_WITHIN = ('all', 'date')`: the values of
+-   `REALLOCATE_WITHIN = ('all', 'date', 'geo', 'item')`: the values of
     `optimization.reallocate_within`.
 -   `COST_FUNCTIONS = (COST_TREATMENT, COST_FIXED_UNIT, COST_SALES_COUPLED)`:
     how the saturation-aware optimizer turns the treatment `T_t` of a unit
@@ -4400,9 +4400,11 @@ target units and `K_+` the same without `Z_0`. The ROI threshold
 (`threshold_roi_type='average'`, the default) or at which its marginal ROI,
 `theta_t fbar'(T) / C_t'(T)`, is `>= r` (`'marginal'`), and
 `T_bar_t^eff = min(T_bar_t, T_t^r)`. The solve is one KKT pass over all
-units (`reallocate_within='all'`) or one per date with the per-date budget
-`K_d = (1 + budget_increment) sum_{t in d} C_t^actual`
-(`reallocate_within='date'`; no cross-day movement). No carryover is
+units (`reallocate_within='all'`) or one per date, per geo or per item, each
+with the budget of its own units,
+`K_g = (1 + budget_increment) sum_{t in g} C_t^actual`
+(`reallocate_within='date'`, `'geo'` or `'item'`; no budget moves between
+two dates, geos or items). No carryover is
 modelled: the response of a row depends on that row's treatment only, which
 is what makes the per-row KKT allocation exact.
 
@@ -4483,10 +4485,11 @@ the metrics, the yearly summary and the charts; `threshold_record` and
 
 -   `ValueError`: On an unknown `budget_mode`, `reallocate_within`,
     `threshold_roi_type` or `cost_function`, a `cap_quantile` outside
-    `(0, 1]`, a cost function other than `'treatment'` without the cost
-    column `treatment_amt` in the frame (a treatment that is not money has no
-    cost without it), or `'sales_coupled'` without `t_ref`, without
-    `sales_col` or with a `cost_scale_col` that is not a column.
+    `(0, 1]`, `reallocate_within` of `'geo'` / `'item'` without `geo_col` /
+    `item_col` in the frame, a cost function other than `'treatment'` without
+    the cost column `treatment_amt` in the frame (a treatment that is not
+    money has no cost without it), or `'sales_coupled'` without `t_ref`,
+    without `sales_col` or with a `cost_scale_col` that is not a column.
 
 **`optimization_metrics.csv` ** — one row per geo / item / `all`
 combination of the target units over `periods`, with the existing columns
@@ -4505,15 +4508,17 @@ units over the aggregated rows, empty without `t_ref`),
 `cap_quantile`, `assumptions` (`no_carryover`), `budget` (the budget `K`),
 `allocated_cost` (the cost of the optimized allocation), `unspent_budget`,
 `marginal_roi_at_optimum` (the smallest marginal ROI among the funded units
-of a solve; with `marginal_roi_at_optimum_min` / `_max`: under
-`reallocate_within='date'` the main column is the **median** of the per-date
-values and the two others their range; all three are equal under `'all'`),
+of a solve; with `marginal_roi_at_optimum_min` / `_max`: a row reports the
+solves that allocate its own units, so under `reallocate_within='date'`,
+`'geo'` or `'item'` the main column is the **median** over those solves and
+the two others their range; all three are equal when the units of the row
+belong to one solve, as under `'all'` or in the row of one geo under `'geo'`),
 `n_units`, `n_units_excluded_negative_roi`,
 `n_units_capped_by_roi`, `n_units_at_support_cap`. `budget`,
 `allocated_cost`, `unspent_budget` and the counts are aggregated over the
 units of that row (a geo row may show a negative `unspent_budget` when budget
-was reallocated into it); `threshold_roi_type`, `budget_mode`, the scope and
-`marginal_roi_at_optimum` describe the whole problem; `budget`,
+was reallocated into it); `threshold_roi_type`, `budget_mode` and the scope
+describe the whole problem; `budget`,
 `unspent_budget`, `marginal_roi_at_optimum`, `budget_increment` and
 `budget_reallocate` are empty under
 `roi_target`. `budget` and `allocated_cost` are in money (the cost of the

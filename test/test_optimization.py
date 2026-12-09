@@ -2155,6 +2155,73 @@ class OptimizeSaturationFrameTest(unittest.TestCase):
       with tempfile.TemporaryDirectory() as out_dir:
         self._run(df, theta, out_dir, reallocate_within="week")
 
+  def test_reallocate_within_geo_and_item_keep_group_totals(self):
+    """"geo" / "item": one KKT problem per geo / item with its own budget."""
+    df, theta = _frame()
+    with tempfile.TemporaryDirectory() as out_dir:
+      pooled = self._run(df, theta, out_dir, threshold_roi=0.1)
+    for scope, other in (("geo", "item"), ("item", "geo")):
+      with self.subTest(scope=scope):
+        with tempfile.TemporaryDirectory() as out_dir:
+          grouped = self._run(
+              df, theta, out_dir, threshold_roi=0.1, reallocate_within=scope
+          )
+          metrics = pd.read_csv(
+              os.path.join(
+                  out_dir, "007_optimization", "optimization_metrics.csv"
+              )
+          )
+        actual = df.groupby(scope)["spend"].sum()
+        optimized = grouped.groupby(scope)["optimized_spend"].sum()
+        # The budget of a geo / an item is its own actual spend: it is never
+        # exceeded, whereas the pooled problem moves spend between them.
+        self.assertTrue((optimized <= actual + 1e-8).all())
+        pooled_totals = pooled.groupby(scope)["optimized_spend"].sum()
+        self.assertTrue((pooled_totals > actual + 1e-6).any())
+        self.assertTrue((metrics["reallocate_within"] == scope).all())
+        own = metrics[
+            (metrics[f"target_{scope}"] != "all")
+            & (metrics[f"target_{other}"] == "all")
+        ].set_index(f"target_{scope}")
+        self.assertCountEqual(own.index, actual.index)
+        for value, row in own.iterrows():
+          self.assertAlmostEqual(row["budget"], actual[value])
+          self.assertGreaterEqual(row["unspent_budget"], -1e-8)
+          # The row of a geo / an item reports its own KKT problem.
+          self.assertEqual(
+              row["marginal_roi_at_optimum_min"],
+              row["marginal_roi_at_optimum_max"],
+          )
+        values = own["marginal_roi_at_optimum"]
+        self.assertGreater(values.max(), values.min())
+        # Every other row has units in all of these problems: the median of
+        # their values with the range.
+        spanning = metrics[metrics[f"target_{scope}"] == "all"]
+        for _, row in spanning.iterrows():
+          self.assertAlmostEqual(
+              row["marginal_roi_at_optimum"], values.median()
+          )
+          self.assertAlmostEqual(
+              row["marginal_roi_at_optimum_min"], values.min()
+          )
+          self.assertAlmostEqual(
+              row["marginal_roi_at_optimum_max"], values.max()
+          )
+
+  def test_reallocate_within_geo_and_item_need_their_column(self):
+    """"geo" / "item" without that column in the frame is an error."""
+    df, theta = _frame()
+    for scope in ("geo", "item"):
+      with self.subTest(scope=scope):
+        with tempfile.TemporaryDirectory() as out_dir:
+          with self.assertRaisesRegex(ValueError, f"needs {scope}_col"):
+            self._run(
+                df.drop(columns=[scope]),
+                theta,
+                out_dir,
+                reallocate_within=scope,
+            )
+
 
 class SpendChartsTest(unittest.TestCase):
   """The ``treatment_types="spend"`` optimizer charts."""

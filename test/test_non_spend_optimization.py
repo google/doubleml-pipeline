@@ -1428,6 +1428,52 @@ class ImpressionsFrameTest(unittest.TestCase):
             total["marginal_roi_at_optimum_max"], per_date.max(), places=9
         )
 
+  def test_reallocate_within_geo_and_item_keep_the_cost_of_every_group(self):
+    """``"geo"`` / ``"item"``: the budget of a geo / an item is in money."""
+    df, theta = _impressions_frame()
+    unit = ((df["impressions"] > 0) & (df["media_cost"] > 0)).to_numpy()
+    for scope, other in (("geo", "item"), ("item", "geo")):
+      with self.subTest(scope):
+        actual = df["media_cost"].where(unit, 0.0).groupby(df[scope]).sum()
+        with tempfile.TemporaryDirectory() as out_dir:
+          out = self._run(
+              df, theta, out_dir, reallocate_within=scope, threshold_roi=0.0
+          )
+          metrics = _read(out_dir, "optimization_metrics.csv")
+        spent = (
+            out["optimized_impressions_spend"].where(unit, 0.0)
+            .groupby(df[scope]).sum()
+        )
+        self.assertTrue(
+            np.all(spent.to_numpy() <= actual.to_numpy() * (1 + 1e-9))
+        )
+        # One solve per geo / item.  Its row reports the smallest marginal
+        # ROI among its own funded rows; the row of all units reports the
+        # median of these values with their range.
+        mroi, funded = self._marginal_roi(df, theta, out)
+        per_group = pd.Series(mroi[funded]).groupby(
+            df[scope].to_numpy()[funded]
+        ).min()
+        for value, expected in per_group.items():
+          row = metrics[
+              (metrics[f"target_{scope}"] == value)
+              & (metrics[f"target_{other}"] == "all")
+          ].iloc[0]
+          self.assertAlmostEqual(row["budget"], actual[value])
+          self.assertAlmostEqual(
+              row["marginal_roi_at_optimum"], expected, places=9
+          )
+        total = _total_row(metrics)
+        self.assertAlmostEqual(
+            total["marginal_roi_at_optimum"], per_group.median(), places=9
+        )
+        self.assertAlmostEqual(
+            total["marginal_roi_at_optimum_min"], per_group.min(), places=9
+        )
+        self.assertAlmostEqual(
+            total["marginal_roi_at_optimum_max"], per_group.max(), places=9
+        )
+
 
 _DISC_KPI = "estimated_incremental_KPI_discount"
 

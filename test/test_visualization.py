@@ -2259,6 +2259,28 @@ class GenerateHtmlReportTest(unittest.TestCase):
     self.assertEqual(metrics["opt_inc_kpi"], 110.0)
     self.assertEqual(metrics["opt_roi"], 1.6)
 
+  def test_optimization_tab_shows_the_scope_and_the_marginal_roi_range(self):
+    """``reallocate_within`` and the range of the marginal ROI reach the tab."""
+    html, metrics = self._optimization_metrics_of_run({
+        "treatment": "tv_spend",
+        "target_geo": "all",
+        "target_item": "all",
+        "saturation_family": "tanh",
+        "budget_mode": "fixed",
+        "reallocate_within": "geo",
+        "marginal_roi_at_optimum": 1.8,
+        "marginal_roi_at_optimum_min": 1.2,
+        "marginal_roi_at_optimum_max": 2.6,
+    })
+    self.assertEqual(metrics["reallocate_within"], "geo")
+    self.assertEqual(metrics["marginal_roi_at_optimum"], 1.8)
+    self.assertEqual(metrics["marginal_roi_min"], 1.2)
+    self.assertEqual(metrics["marginal_roi_max"], 2.6)
+    # The script names the scope and, when the selection spans several KKT
+    # problems, the range of their values.
+    self.assertIn('"; no budget moves between two "', html)
+    self.assertIn('"one value per KKT problem, median "', html)
+
   def test_names_with_markup_characters_are_shown_as_named(self):
     """A name with ``<``, ``&`` or quotes is text everywhere, never markup."""
     treatment = 'disc<b>ount & "5%"'

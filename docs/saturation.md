@@ -193,7 +193,7 @@ The keys in detail:
 | `optimization.threshold_roi_type` | `"average"` (`"marginal"` for a `price` / `percentage` treatment and whenever `opt_gross_margin` is given) | The quantity of every unit that `opt_threshold_roi = r` bounds from below; it defines the ROI cap `T_t^r`. `"average"`: the ROI of the unit, `theta_t fbar(T)/T >= r`. `"marginal"`: the ROI of its last unit of spend, `theta_t fbar'(T) >= r`. See the table under "Saturation-aware optimization" for what each type maximizes. |
 | `optimization.budget_reallocate` | `True` | `fixed` only. `True` (default): `K' = K`, solve once with the effective caps `min(T_bar_t, T_t^r)` (spend freed by negative-ROI units and the ROI cap is redistributed). `False`: `K' = K_+` (negative-ROI spend removed). Under `"average"`: solve with the caps `T_bar_t`, then cut to `T_t^r` without redistribution (`unspent_budget`). Under `"marginal"`: the same single solve as with `True`, within `K_+` (every funded unit keeps a marginal ROI of `r` or more, so nothing is cut afterwards). |
 | `optimization.cap_quantile` | `1.0` | `q` of the support cap `T_bar_t = max(Q_q(cell_t), T_t^actual)`: `Q_q` is the `q`-quantile of the **positive** actual treatment within the unit's geo × item cell (consistent with `T_ref = q95(T>0)`; zero-spend rows do not shift it), floored at the unit's own actual spend. `1.0` (default) is the cell maximum — today's behaviour, where one outlier day lifts the cap of every unit in its cell. With e.g. `0.95` the other units are capped at the 95 % point while the outlier day keeps its own spend as its cap: it is never increased, but may still be reduced by the KKT condition or the ROI cap like any unit. Must be in `(0, 1]`. |
-| `optimization.reallocate_within` | `"all"` | Scope of the KKT problem. `"all"`: one problem over every allocation unit (spend moves across days, geos and items; today's behaviour). `"date"`: one problem per date with the per-date budget `K_d = (1 + budget_increment) * sum_{t in d} T_t^actual` — no cross-day movement; the marginal ROI at the optimum becomes per date (`marginal_roi_at_optimum` in `optimization_metrics.csv` is the median over the dates, with `marginal_roi_at_optimum_min` / `_max`). See the no-carryover note under "Saturation-aware optimization". |
+| `optimization.reallocate_within` | `"all"` | The rows that share one budget. `"all"`: one KKT problem over every allocation unit (spend moves across days, geos and items; today's behaviour). `"date"`, `"geo"` or `"item"`: one problem per date, per geo or per item, each with the budget of its own units, `K_g = (1 + budget_increment) * sum_{t in g} C_t^actual` — no budget moves between two dates, geos or items. `"geo"` needs `geo_col` and `"item"` needs `item_col`. The marginal ROI at the optimum then differs between the problems: every row of `optimization_metrics.csv` reports the problems that allocate its own units (`marginal_roi_at_optimum` is their median, with `marginal_roi_at_optimum_min` / `_max`), so under `"geo"` the row of a geo shows the value of that geo. See the no-carryover note under "Saturation-aware optimization". |
 | `opt_threshold_roi` (top level) | `None` (the threshold is then `1.0`, or derived from `opt_gross_margin`) | ROI floor `r`: one number that is 0 or more, or the name of a column that holds one threshold greater than 0 per row. It is applied per row across both `simple_optimization=True` and `False` (including `budget_mode='roi_target'`, which needs `r > 0`). The saturation-aware optimizer applies it to the ROI or to the marginal ROI of a row, as `optimization.threshold_roi_type` says. |
 | `opt_gross_margin` (top level) | `None` | The gross margin `m` (a number greater than 0 and less than 1, or a column name) instead of `opt_threshold_roi`: `r = 1 / m` for `spend` / `impressions`, `r = (1 - m) / m` for `price` / `percentage`. See [Gross margin](advanced.md#gross-margin-opt_gross_margin). |
 | `opt_geos`, `opt_items` (top level) | `None` | Restrict the allocation units of the saturation-aware optimizer to these geos / items (`None` = all rows of the column). Rows outside keep their actual values in the `optimized_*` columns. |
@@ -470,10 +470,12 @@ margin](advanced.md#gross-margin-opt_gross_margin).
 > geo × item × period level (totals over `opt_periods`), not day by day. To
 > keep every day's total fixed, set `optimization.reallocate_within: "date"`:
 > one KKT problem per date with the per-date budget
-> `K_d = (1 + budget_increment) * sum_{t in d} T_t^actual` (spend still moves
+> `K_d = (1 + budget_increment) * sum_{t in d} C_t^actual` (spend still moves
 > across geos and items within the day; the marginal ROI at the optimum is
 > then per date and `optimization_metrics.csv` reports its median with
-> `marginal_roi_at_optimum_min` / `_max`). If a **lag of the treatment**
+> `marginal_roi_at_optimum_min` / `_max`). `"geo"` and `"item"` keep the
+> total of every geo or of every item fixed in the same way (spend still
+> moves across days). If a **lag of the treatment**
 > (`<treatment>_l<p>` from `create_lagged_features`) is among `x_cols` or
 > `covariates_for_cate`, `X_t` depends on past `T` and the separability no
 > longer holds; the run warns about it at its start. Adstock / carryover itself
@@ -488,13 +490,15 @@ row also carries `threshold_roi_type`, `budget_mode`, `budget_reallocate`,
 optimized allocation costs), `unspent_budget`, `marginal_roi_at_optimum`
 (the smallest marginal ROI among the funded units, i.e. what the last unit of
 cost earns where it earns least; empty under `roi_target`; with
-`marginal_roi_at_optimum_min` / `_max`, equal to it under
-`reallocate_within = "all"`), `n_units`, `n_units_excluded_negative_roi`,
+`marginal_roi_at_optimum_min` / `_max`, equal to it when the units of the row
+belong to one KKT problem, as under `reallocate_within = "all"`), `n_units`,
+`n_units_excluded_negative_roi`,
 `n_units_capped_by_roi` and `n_units_at_support_cap` (`budget`,
 `allocated_cost`, `unspent_budget` and the counts are aggregated over the
 units of that row, so a geo row can show a negative `unspent_budget` when
-budget was reallocated into it; `threshold_roi_type`, `budget_mode`, the scope
-and `marginal_roi_at_optimum` describe the whole problem). The
+budget was reallocated into it; `marginal_roi_at_optimum` is that of the KKT
+problems that allocate the units of that row; `threshold_roi_type`,
+`budget_mode` and the scope describe the whole problem). The
 same values appear in the HTML descriptive block of the `007_optimization`
 tab. When `treatment_type="spend"` it also writes, per geo, per item and for
 the total, the two-line chart `<prefix>_original_vs_optimal_treatment.png`

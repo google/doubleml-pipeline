@@ -759,6 +759,23 @@ class OptimizationSettingsTest(unittest.TestCase):
     )
     self.assertEqual(orch.cap_quantile, 0.95)
     self.assertEqual(orch.reallocate_within, "date")
+    # "geo" / "item" group the rows by geo_col / item_col and need it.
+    for scope in ("geo", "item"):
+      with self.subTest(scope=scope):
+        config = {
+            "saturation": {"family": "tanh"},
+            "optimization": {"reallocate_within": scope.capitalize()},
+        }
+        orch = workflow.CausalWorkflowOrchestrator(
+            optimize=True,
+            saturation_config=config,
+            **self._kwargs(**{f"{scope}_col": scope}),
+        )
+        self.assertEqual(orch.reallocate_within, scope)
+        with self.assertRaisesRegex(ValueError, f"needs {scope}_col"):
+          workflow.CausalWorkflowOrchestrator(
+              optimize=True, saturation_config=config, **self._kwargs()
+          )
     for bad in ({"cap_quantile": 0.0}, {"cap_quantile": 1.5},
                 {"cap_quantile": "0.9"}, {"cap_quantile": True},
                 {"reallocate_within": "week"}, {"cap_quantil": 0.9}):

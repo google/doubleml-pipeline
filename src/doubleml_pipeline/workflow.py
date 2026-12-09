@@ -355,8 +355,9 @@ _CONFIG_KEYS = {
     "final_fit": frozenset({"data"}),
     # budget_mode / budget_reallocate join budget_increment; cap_quantile
     # (support cap quantile, default 1.0) and reallocate_within
-    # ("all" | "date") are the allocation-scope settings; threshold_roi_type
-    # ("average" | "marginal") names what opt_threshold_roi bounds.
+    # ("all" | "date" | "geo" | "item") are the allocation-scope settings;
+    # threshold_roi_type ("average" | "marginal") names what opt_threshold_roi
+    # bounds.
     "optimization": frozenset({
         "budget_increment",
         "budget_mode",
@@ -845,8 +846,9 @@ class CausalWorkflowOrchestrator:
         True if reallocate_value is None else bool(reallocate_value)
     )
     # cap_quantile (support cap T_bar_t = max(Q_q(cell), T_actual); 1.0 =
-    # cell maximum) and reallocate_within ("all" | "date"); both validated
-    # by _validate_config above.
+    # cell maximum) and reallocate_within (the rows that share one budget:
+    # "all" | "date" | "geo" | "item"); both validated by _validate_config
+    # above.
     self.cap_quantile = float(
         optimization_cfg.get("cap_quantile", optimization.DEFAULT_CAP_QUANTILE)
     )
@@ -855,6 +857,16 @@ class CausalWorkflowOrchestrator:
         .strip()
         .lower()
     )
+    scope_columns = {"geo": self.geo_col, "item": self.item_col}
+    if (
+        self.reallocate_within in scope_columns
+        and not scope_columns[self.reallocate_within]
+    ):
+      raise ValueError(
+          f"optimization.reallocate_within = '{self.reallocate_within}' needs"
+          f" {self.reallocate_within}_col, the column that holds the"
+          f" {self.reallocate_within} of every row."
+      )
     # threshold_roi_type: the threshold bounds the ROI of every unit
     # ("average") or its marginal ROI ("marginal"); validated by
     # _validate_config above.  Without a value from the caller it is
