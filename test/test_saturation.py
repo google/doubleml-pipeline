@@ -1188,12 +1188,12 @@ class NormalizationBridgeTest(unittest.TestCase):
         self.assertAlmostEqual(float(value[0]), 0.0)
 
   def test_scalar_alpha_still_returns_a_float(self):
-    """Backward compatibility: existing scalar call sites are unchanged."""
+    """Backward compatibility: scalar alpha returns float, array returns array."""
     for family in saturation.SUPPORTED_FAMILIES:
       with self.subTest(family=family):
-        self.assertIsInstance(saturation.clip_alpha(family, 0.5), float)
+        self.assertIsInstance(saturation.validate_alpha(family, 0.5), float)
     self.assertIsInstance(
-        saturation.clip_alpha("exp", np.array([0.5, 1.0])), np.ndarray
+        saturation.validate_alpha("exp", np.array([0.5, 1.0])), np.ndarray
     )
 
 
@@ -1399,6 +1399,163 @@ class RLossProfileTest(unittest.TestCase):
     self.assertLess(
         abs(alpha_star - alpha0), float(np.diff(grid).max()) * 1.5
     )
+
+
+class ValidateAlphaAndLargeScaleTest(unittest.TestCase):
+  """Regression tests for validate_alpha and large-scale treatments."""
+
+  def test_preserves_small_positive_alpha_without_clipping(self):
+    """Small positive alpha values pass through without fixed clipping."""
+    for family in ("tanh", "exp", "log"):
+      with self.subTest(family=family):
+        self.assertEqual(saturation.validate_alpha(family, 5e-8), 5e-8)
+        arr = np.array([1e-12, 5e-8, 0.5])
+        np.testing.assert_array_equal(
+            saturation.validate_alpha(family, arr), arr
+        )
+    self.assertEqual(saturation.validate_alpha("power", 1e-4), 1e-4)
+    self.assertEqual(saturation.validate_alpha("power", 1.0 - 1e-4), 1.0 - 1e-4)
+
+  def test_rejects_out_of_domain_and_non_finite_alpha(self):
+    """Non-finite, non-positive, unsupported, and power >= 1 values fail."""
+    for family in saturation.SUPPORTED_FAMILIES:
+      for bad in (0.0, -0.1, float("nan"), float("inf"), float("-inf")):
+        with self.subTest(family=family, bad=bad):
+          with self.assertRaises(ValueError):
+            saturation.validate_alpha(family, bad)
+    for bad_power in (1.0, 1.5, np.array([0.5, 1.0])):
+      with self.subTest(bad_power=bad_power):
+        with self.assertRaises(ValueError):
+          saturation.validate_alpha("power", bad_power)
+    with self.assertRaises(ValueError):
+      saturation.validate_alpha("exp", np.array([0.5, 0.0]))
+    with self.assertRaises(ValueError):
+      saturation.validate_alpha("unknown", 0.5)
+
+  def test_exp_small_argument_avoids_cancellation(self):
+    """Tiny alpha * T avoids catastrophic cancellation via expm1."""
+    x = 1e-14
+    got = float(saturation.apply_saturation(np.array([1.0]), "exp", x)[0])
+    self.assertAlmostEqual(got, x, delta=1e-24)
+
+  def test_large_divisor_bridge_identity_holds_for_all_families(self):
+    """Bridge identities hold when divisors reach 1e7-5e8."""
+    t_norm = np.array([0.0, 0.25, 1.0, 2.0, 4.0])
+    t_ref = 2.0
+    for divisor in (
+        np.full_like(t_norm, 1e7),
+        np.array([1e5, 1e6, 1e7, 5e7, 5e8]),
+    ):
+      t_raw = t_norm * divisor
+      t_ref_raw = saturation.raw_scale_reference(t_ref, divisor)
+      for family, alpha in (
+          ("tanh", 0.5),
+          ("exp", 0.5),
+          ("log", 1.5),
+          ("power", 0.6),
+      ):
+        with self.subTest(family=family, varying=divisor[0] != divisor[-1]):
+          alpha_raw, _ = saturation.rescale_alpha_to_raw(family, alpha, divisor)
+          fbar_norm = saturation.normalized_saturation(
+              t_norm, family, alpha, t_ref
+          )
+          fbar_raw = saturation.normalized_saturation(
+              t_raw, family, alpha_raw, t_ref_raw
+          )
+          np.testing.assert_allclose(
+              fbar_raw, fbar_norm, rtol=1e-12, atol=1e-12
+          )
+          deriv_norm = (
+              saturation.saturation_derivative(t_norm, family, alpha)
+              / saturation.apply_saturation(np.array([t_ref]), family, alpha)[0]
+          )
+          deriv_raw = (
+              saturation.saturation_derivative(t_raw, family, alpha_raw)
+              / saturation.apply_saturation(t_ref_raw, family, alpha_raw)
+          )
+          # `power` has infinite slope at T = 0 (guarded at _EPS), so compare
+          # its derivative on T > 0; the other three families have finite
+          # slope at 0 as well.
+          pos_mask = (
+              t_norm > 0
+              if family == "power"
+              else np.ones_like(t_norm, dtype=bool)
+          )
+          np.testing.assert_allclose(
+              (deriv_raw * divisor)[pos_mask],
+              deriv_norm[pos_mask],
+              rtol=1e-12,
+              atol=1e-12,
+          )
+          if family in ("tanh", "exp"):
+            t_half_norm = saturation.half_saturation_point(family, alpha)
+            t_half_raw = saturation.half_saturation_point(family, alpha_raw)
+            np.testing.assert_allclose(
+                t_half_raw, t_half_norm * divisor, rtol=1e-12
+            )
+
+  def test_large_divisor_phase4_allocation_is_scale_invariant(self):
+    """Phase 4 KKT allocation stays scale-invariant under divisor = 1e7."""
+    divisor = 1e7
+    theta = np.array([1e8, 2e8])
+    alpha_norm = 0.5
+    t_ref_norm = 2.0
+    caps_norm = np.array([2.0, 2.0])
+    budget_norm = 2.0
+    for family in ("tanh", "exp"):
+      with self.subTest(family=family):
+        sol_norm = saturation.solve_budget_allocation(
+            family,
+            alpha_norm,
+            theta,
+            budget_norm,
+            caps_norm,
+            t_ref=t_ref_norm,
+        )
+        alpha_raw, _ = saturation.rescale_alpha_to_raw(
+            family, alpha_norm, np.full(2, divisor)
+        )
+        t_ref_raw = saturation.raw_scale_reference(
+            t_ref_norm, np.full(2, divisor)
+        )
+        sol_raw = saturation.solve_budget_allocation(
+            family,
+            alpha_raw,
+            theta,
+            budget_norm * divisor,
+            caps_norm * divisor,
+            t_ref=t_ref_raw,
+        )
+        np.testing.assert_allclose(
+            sol_raw.allocation,
+            sol_norm.allocation * divisor,
+            rtol=1e-9,
+            atol=1e-6,
+        )
+        if family == "tanh":
+          np.testing.assert_allclose(
+              sol_raw.allocation, [0.0, 2.0 * divisor], rtol=1e-9, atol=1.0
+          )
+
+  def test_unscaled_large_treatment_auto_grid_is_not_collapsed(self):
+    """Unscaled large treatments keep 25 distinct auto-grid curves."""
+    rng = np.random.default_rng(11)
+    t_large = rng.uniform(1e6, 2e7, size=200)
+    t_ref = saturation.reference_point(t_large)
+    for family in ("tanh", "exp"):
+      with self.subTest(family=family):
+        grid = saturation.build_half_saturation_grid(t_large, family)
+        self.assertTrue(np.all(grid.alphas < 1e-6))
+        self.assertEqual(len(np.unique(np.round(grid.t_half, 3))), 25)
+        f_mid = np.array([
+            float(
+                saturation.normalized_saturation(
+                    np.array([float(np.median(t_large))]), family, a, t_ref
+                )[0]
+            )
+            for a in grid.alphas
+        ])
+        self.assertGreater(float(np.ptp(f_mid)), 0.1)
 
 
 if __name__ == "__main__":

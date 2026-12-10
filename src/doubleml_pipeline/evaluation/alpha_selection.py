@@ -3014,7 +3014,7 @@ def select_alpha(
               family, float(fallback_half_saturation)
           )
       )
-    alpha_hat = float(saturation.clip_alpha(family, alpha_fixed))
+    alpha_hat = float(saturation.validate_alpha(family, alpha_fixed))
     fallback_used = True
     selected_family = family
     messages.append(

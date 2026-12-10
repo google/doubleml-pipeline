@@ -249,37 +249,50 @@ def default_alpha_bounds(family: str) -> Tuple[float, float]:
   return (0.05, 5.0)
 
 
-def clip_alpha(
+def validate_alpha(
     family: str, alpha: Union[float, np.ndarray]
 ) -> Union[float, np.ndarray]:
-  """Clips alpha into the admissible open interval of the family.
+  """Validates that ``alpha`` lies in the admissible open interval of the family.
 
-  A scalar in gives a ``float`` out, so every pre-existing scalar call site is
-  bit-for-bit unchanged.  An array in gives an array out, which is what the
-  treatment normalization bridge needs for the row-varying ``alpha_i`` of
-  ``population_median_normalize``.
+  Rejects non-finite values, ``alpha <= 0`` for every family, and
+  ``alpha >= 1`` for ``power`` (which requires ``0 < alpha < 1`` for concavity)
+  without clipping valid positive values of any magnitude.  A scalar in gives a
+  ``float`` out; an array in gives a float array of the same shape, which is
+  what the treatment normalization bridge needs for the row-varying ``alpha_i``
+  of ``population_median_normalize``.
 
   Args:
     family: One of ``SUPPORTED_FAMILIES``.
-    alpha: Saturation parameter(s) to clip.
+    alpha: Saturation parameter(s) to validate.
 
   Returns:
-    The clipped alpha: a ``float`` if ``alpha`` is a scalar, otherwise an array
-    of the same shape as ``alpha``.
+    The validated alpha: a ``float`` if ``alpha`` is a scalar, otherwise a
+    float array of the same shape as ``alpha``.
+
+  Raises:
+    ValueError: If ``family`` is unsupported or any entry of ``alpha`` is
+      non-finite or outside the admissible open interval.
   """
+  if family not in SUPPORTED_FAMILIES:
+    raise ValueError(f"Unsupported saturation family '{family}'.")
   arr = np.asarray(alpha, dtype=float)
-  if family == "power":
-    out = np.clip(arr, 1e-3, 1.0 - 1e-3)
-  else:
-    out = np.maximum(arr, 1e-6)
-  return float(out) if out.ndim == 0 else out
+  if np.any(~np.isfinite(arr)) or np.any(arr <= 0.0):
+    raise ValueError(
+        f"alpha must be finite and strictly positive for family '{family}'"
+        f" (got {alpha})."
+    )
+  if family == "power" and np.any(arr >= 1.0):
+    raise ValueError(
+        f"alpha must lie in (0, 1) for family 'power' (got {alpha})."
+    )
+  return float(arr) if arr.ndim == 0 else arr
 
 
 def _broadcast_alpha(
     family: str, alpha: Union[float, np.ndarray], like: np.ndarray
 ) -> np.ndarray:
-  """Clips ``alpha`` and broadcasts it to the shape of ``like``."""
-  arr = np.asarray(clip_alpha(family, alpha), dtype=float)
+  """Validates ``alpha`` and broadcasts it to the shape of ``like``."""
+  arr = np.asarray(validate_alpha(family, alpha), dtype=float)
   return np.broadcast_to(arr, np.shape(like)).astype(float, copy=False)
 
 
@@ -337,14 +350,20 @@ def rescale_alpha_to_raw(
   div = np.asarray(divisor, dtype=float)
   # A non-positive or non-finite divisor means "no normalization for this row".
   div = np.where(np.isfinite(div) & (div > 0.0), div, 1.0)
-  alpha_value = float(clip_alpha(family, float(alpha)))
+  alpha_value = float(validate_alpha(family, float(alpha)))
   ones = np.ones_like(div)
   # tanh(lambda (T/c) / 2) = tanh((lambda/c) T / 2), i.e. the same
   # rescaling as `exp` (lambda_i = lambda / c_i, gain_i = 1).
   if family in ("exp", "tanh"):
-    return np.asarray(clip_alpha(family, alpha_value / div), dtype=float), ones
+    return (
+        np.asarray(validate_alpha(family, alpha_value / div), dtype=float),
+        ones,
+    )
   if family == "log":
-    return np.asarray(clip_alpha(family, alpha_value * div), dtype=float), ones
+    return (
+        np.asarray(validate_alpha(family, alpha_value * div), dtype=float),
+        ones,
+    )
   if family == "power":
     return np.full_like(div, alpha_value), np.power(div, -alpha_value)
   raise ValueError(f"Unsupported saturation family '{family}'.")
@@ -405,11 +424,11 @@ def apply_saturation(
   t_arr = np.asarray(t_values, dtype=float)
   sign = np.sign(t_arr)
   magnitude = np.abs(t_arr)
-  alpha = clip_alpha(family, alpha)
+  alpha = validate_alpha(family, alpha)
   if family == "tanh":
     return sign * np.tanh(0.5 * alpha * magnitude)
   if family == "exp":
-    return sign * (1.0 - np.exp(-alpha * magnitude))
+    return sign * (-np.expm1(-alpha * magnitude))
   if family == "log":
     return sign * np.log1p(magnitude / alpha)
   if family == "power":
@@ -574,7 +593,7 @@ def saturation_derivative(
     ``d f(T; alpha) / dT`` broadcast over ``t_values`` and ``alpha``.
   """
   t_arr = np.abs(np.asarray(t_values, dtype=float))
-  alpha = clip_alpha(family, alpha)
+  alpha = validate_alpha(family, alpha)
   if family == "tanh":
     # f'(T) = (lambda / 2) * (1 - f(T)^2).
     f_val = np.tanh(0.5 * alpha * t_arr)
@@ -613,7 +632,7 @@ def half_saturation_point(
     ``T_1/2`` (``T_knee`` for ``log``) with the same shape as ``alpha`` (a
     float for a scalar).
   """
-  arr = np.asarray(clip_alpha(family, alpha), dtype=float)
+  arr = np.asarray(validate_alpha(family, alpha), dtype=float)
   if family == "tanh":
     out = math.log(3.0) / arr
   elif family == "exp":
@@ -712,7 +731,7 @@ def build_alpha_grid(grid_cfg: Dict[str, Any], family: str) -> np.ndarray:
     raise ValueError(
         f"Unsupported saturation.grid.scale '{scale}' (use 'log' or 'linear')."
     )
-  return np.array([clip_alpha(family, a) for a in grid], dtype=float)
+  return np.asarray(validate_alpha(family, grid), dtype=float)
 
 
 class TreatmentBasis:
@@ -1178,11 +1197,14 @@ class AlphaGrid:
     """Maps a coordinate value back to alpha."""
     if self.coord_kind == "log_t_half":
       return float(
-          alpha_from_half_saturation(self.family, math.exp(coord_value))
+          validate_alpha(
+              self.family,
+              alpha_from_half_saturation(self.family, math.exp(coord_value)),
+          )
       )
     if self.coord_kind == "log_alpha":
-      return float(clip_alpha(self.family, math.exp(coord_value)))
-    return float(clip_alpha(self.family, coord_value))
+      return float(validate_alpha(self.family, math.exp(coord_value)))
+    return float(validate_alpha(self.family, coord_value))
 
   def coord_of(self, alpha: float) -> float:
     """Maps alpha to the grid coordinate."""
@@ -1496,7 +1518,7 @@ def marginal_effect_at_zero(
   Returns:
     ``fbar'(0)`` shaped like ``alpha``.
   """
-  alpha_arr = np.asarray(clip_alpha(family, alpha), dtype=float)
+  alpha_arr = np.asarray(validate_alpha(family, alpha), dtype=float)
   kappa = _normalization_constant(family, alpha_arr, t_ref, alpha_arr)
   if family == "tanh":
     slope = 0.5 * alpha_arr

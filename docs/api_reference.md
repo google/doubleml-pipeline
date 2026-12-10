@@ -2693,14 +2693,16 @@ Returns the default `(lo, hi)` alpha bounds used by **manual** grids:
 `(0.05, 0.95)` for `'power'` (which requires `0 < alpha < 1`), `(0.05, 5.0)`
 for `'tanh'`, `'exp'` and `'log'`.
 
-### Function: `clip_alpha`
+### Function: `validate_alpha`
 
-#### `clip_alpha(family: str, alpha: Union[float, np.ndarray]) -> Union[float, np.ndarray]`
+#### `validate_alpha(family: str, alpha: Union[float, np.ndarray]) -> Union[float, np.ndarray]`
 
-Clips `alpha` into the family's valid domain: `[1e-3, 1 - 1e-3]` for
-`power`, `[1e-6, inf)` otherwise. A scalar in gives a `float` out; an array
-in gives an array of the same shape (the row-varying `alpha_i` of the
-normalization bridge).
+Validates that `alpha` is finite and lies in the family's admissible open
+interval: `(0, 1)` for `power`, `(0, inf)` otherwise. Valid positive values of
+any magnitude pass through unchanged (no fixed lower-bound clipping). Raises
+`ValueError` for an unsupported family or any out-of-domain / non-finite entry.
+A scalar in gives a `float` out; an array in gives a float array of the same
+shape (the row-varying `alpha_i` of the normalization bridge).
 
 ### Function: `apply_saturation`
 
@@ -2852,7 +2854,7 @@ defaults are accepted (and are necessary for large-scale treatments; see the
 `saturation` config examples). Raises `ValueError` if `num < 2`, if
 `min >= max`, if `min <= 0` (the grid must stay bounded away from the parameter
 space boundary), if `family='power'` and `max >= 1`, or if `scale` is neither
-`'log'` nor `'linear'`. The values pass through `clip_alpha`.
+`'log'` nor `'linear'`. The values are validated with `validate_alpha`.
 
 ### Function: `resolve_grid_mode`
 
