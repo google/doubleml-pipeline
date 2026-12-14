@@ -29,12 +29,14 @@ string that is concatenated into ``innerHTML``.
 """
 
 import base64
+from collections.abc import Sequence
 import html as html_lib
 import json
 import os
 import re
 from typing import Any
 
+from doubleml_pipeline.preprocessing import features
 from doubleml_pipeline.utils import io as pipeline_io
 import pandas as pd
 
@@ -97,18 +99,125 @@ def _json_for_script(value: Any) -> str:
   )
 
 
-# The tabs of a non-spend treatment: (number, name) of
-# ``roi_output_<number>_<name> (<treatment>)``; the tab element is
-# ``tab_<treatment>_roi_output_<number>``.
-_ROI_OUTPUT_TABS = (
-    ("001", "time_series_charts"),
-    ("002", "result_in_sale_periods"),
-    ("003", "roi_by_month"),
-    ("004", "roi_by_geo"),
-    ("005", "roi_by_item"),
-    ("006", "updated_prior"),
-    ("007", "optimization"),
-)
+def _dim_omit_reason(
+    has_date: bool,
+    col: Any,
+    values: Sequence[Any],
+    dim_name: str,
+) -> str:
+  """Human-readable reason why a geo or item tab is omitted."""
+  if not col:
+    return f"{dim_name}_col is not set"
+  if not values:
+    return f"no {dim_name} values in data"
+  if not has_date:
+    return "date_col is not set"
+  return f"{dim_name}_col is not set"
+
+
+def _roi_inputs_omit_reason(
+    treatment: str,
+    metadata: dict[str, Any],
+    treatment_spend_cols: dict[str, Any],
+) -> str | None:
+  """Returns why non-spend ROI outputs are unavailable, or None if available.
+
+  Older ``metadata.json`` files did not record ``sales_col``; when that key is
+  absent only ``treatment_spend_cols`` is checked so legacy reports keep
+  rendering their ROI tabs.
+  """
+  has_spend_col = bool(treatment_spend_cols.get(treatment))
+  has_sales_col = (
+      bool(metadata.get("sales_col")) if "sales_col" in metadata else True
+  )
+  if has_spend_col and has_sales_col:
+    return None
+  if not has_spend_col and not has_sales_col:
+    return "treatment_spend_cols and sales_col are not set"
+  if not has_spend_col:
+    return "treatment_spend_cols is not set"
+  return "sales_col is not set"
+
+
+def _omitted_tabs_footnote_html(
+    omitted_tabs: Sequence[tuple[str, str]],
+) -> str:
+  """Renders a single-line footnote listing omitted tabs grouped by reason."""
+  if not omitted_tabs:
+    return ""
+  grouped: dict[str, list[str]] = {}
+  for label, reason in omitted_tabs:
+    grouped.setdefault(reason, []).append(label)
+  parts = []
+  for reason, labels in grouped.items():
+    names_html = ", ".join(f"<code>{_esc(label)}</code>" for label in labels)
+    parts.append(f"{names_html} ({_esc(reason)})")
+  return (
+      '    <div class="tab-footnote"><strong>Note &mdash; Omitted'
+      f' tabs:</strong> {"; ".join(parts)}.</div>\n'
+  )
+
+
+def _optimization_tab_body(treatment: str | None, dim_opts: str) -> str:
+  """Builds the inner HTML of an optimization tab (spend or non-spend).
+
+  Args:
+    treatment: The treatment column name for a non-spend
+      ``roi_output_007_optimization`` tab, or ``None`` for the spend
+      ``007_optimization`` tab.
+    dim_opts: Pre-built ``<option>`` markup for the dimension selector.
+
+  Returns:
+    The tab body HTML (without the surrounding ``tab-content`` ``<div>``).
+  """
+  if treatment is None:
+    heading = "Optimization"
+    select_id = "sel_007_dim"
+    onchange_expr = "updateImgOpt007_main()"
+    metrics_id = "opt_metrics_007_main"
+    first_img_id = "img_007_spend_vs_est"
+    img_prefix = "img_007"
+    yearly_id = "yearly_matrix_007_main"
+  else:
+    t_txt = _esc(treatment)
+    t_js = _js_arg(treatment)
+    heading = f"ROI Output 007: Optimization ({t_txt})"
+    select_id = f"sel_{t_txt}_007_dim"
+    onchange_expr = f"updateImgOpt007({t_js})"
+    metrics_id = f"opt_metrics_{t_txt}_007"
+    first_img_id = f"img_{t_txt}_007"
+    img_prefix = f"img_{t_txt}_007"
+    yearly_id = f"yearly_matrix_{t_txt}_007"
+  return (
+      f"        <h3>{heading}</h3>\n"
+      f'        <select id="{select_id}" onchange="{onchange_expr}">\n'
+      f"            {dim_opts}\n"
+      "        </select>\n"
+      "        <br>\n"
+      f'        <div id="{metrics_id}"></div>\n'
+      f'        <img id="{first_img_id}" class="chart-img" src=""'
+      ' onclick="expandImage(this.src)"'
+      " onerror=\"this.style.display='none'\">\n"
+      f'        <img id="{img_prefix}_treatment" class="chart-img" src=""'
+      ' onclick="expandImage(this.src)"'
+      " onerror=\"this.style.display='none'\">\n"
+      f'        <img id="{img_prefix}_outcome" class="chart-img" src=""'
+      ' onclick="expandImage(this.src)"'
+      " onerror=\"this.style.display='none'\">\n"
+      f'        <img id="{img_prefix}_before_after" class="chart-img" src=""'
+      ' onclick="expandImage(this.src)"'
+      " onerror=\"this.style.display='none'\">\n"
+      f'        <img id="{img_prefix}_incremental_before_after"'
+      ' class="chart-img" src="" onclick="expandImage(this.src)"'
+      " onerror=\"this.style.display='none'\">\n"
+      f'        <img id="{img_prefix}_roi_before_after" class="chart-img"'
+      ' src="" onclick="expandImage(this.src)"'
+      " onerror=\"this.style.display='none'\">\n"
+      f'        <img id="{img_prefix}_profit_before_after" class="chart-img"'
+      ' src="" onclick="expandImage(this.src)"'
+      " onerror=\"this.style.display='none'\">\n"
+      f'        <div id="{yearly_id}"></div>'
+  )
 
 
 def _sanitize_for_filename(value: str) -> str:
@@ -360,10 +469,10 @@ def _simple_optimization_text(
   return f"user selection: {user_txt} | final decision: {final_txt}"
 
 
-def _phase0_tab_html(
+def _phase0_tab_body(
     output_dir: str, phase0_meta: dict[str, dict[str, Any]]
 ) -> str:
-  """Builds the ``000_saturation`` tab of the report.
+  """Builds the inner HTML of the ``000_saturation`` tab.
 
   Embeds ``diag2_rloss_profile.png`` and the alpha profile chart
   ``summary_alpha_profile_<treatment>.png`` (grid construction, seed-wise
@@ -378,7 +487,7 @@ def _phase0_tab_html(
     phase0_meta: ``metadata['saturation_phase0']`` (treatment -> info).
 
   Returns:
-    The tab's HTML (a ``tab-content`` div).
+    The tab body HTML (without the surrounding ``tab-content`` ``<div>``).
   """
   blocks = []
   for treatment, info in phase0_meta.items():
@@ -459,10 +568,8 @@ def _phase0_tab_html(
         f"<h4>{_esc(treatment)}</h4><div class=\"row-mid\">{rows}</div>{images}"
     )
   return (
-      '\n    <div id="tab_000_saturation" class="tab-content">\n'
       "        <h3>Phase 0: Saturation / Alpha Selection</h3>\n        "
       + "".join(blocks)
-      + "\n    </div>\n"
   )
 
 
@@ -1138,13 +1245,6 @@ def generate_html_report(output_dir: str) -> str | None:
       metadata, phase4_optimization
   )
 
-  # 000_saturation tab (saturation runs only).
-  phase0_button = ""
-  if saturation_phase0:
-    phase0_button = (
-        "        <button class=\"tab-button\" onclick=\"openTab(event,"
-        " 'tab_000_saturation')\">000_saturation</button>\n"
-    )
   # Linear-fallback notice for the optimization descriptive block, keyed
   # like `optMetricsData` ("main" for spend, the treatment name otherwise).
   phase4_fallback = {}
@@ -1156,6 +1256,345 @@ def generate_html_report(output_dir: str) -> str | None:
       )
       phase4_fallback[key] = info
   phase4_fallback_json = _json_for_script(phase4_fallback)
+
+  # Single-source tab registration: every visible tab is added once as
+  # `(tab_id, button_label, body_html)` so button IDs and panel IDs cannot
+  # diverge; omitted tabs are recorded with their reason for the footnote.
+  has_date = bool(date_col)
+  has_geo = bool(geo_col and geos)
+  has_item = bool(item_col and items)
+  if "run_sensitivity" in metadata:
+    has_sensitivity = bool(metadata["run_sensitivity"])
+  else:
+    sens_prefix = f"{io.PHASE4_DIR}/graph/006_sensitivity/"
+    has_sensitivity = any(path.startswith(sens_prefix) for path in image_dict)
+  can_optimize = bool(optimization) and len(treatment_cols) <= 1
+  opt_omit_reason = (
+      "multiple treatments are not supported for optimization"
+      if len(treatment_cols) > 1
+      else "optimize is False"
+  )
+  geo_omit_reason = _dim_omit_reason(has_date, geo_col, geos, "geo")
+  item_omit_reason = _dim_omit_reason(has_date, item_col, items, "item")
+
+  tabs: list[tuple[str, str, str]] = []
+  omitted_tabs: list[tuple[str, str]] = []
+
+  def add_tab(tab_id: str, label: str, body_html: str) -> None:
+    tabs.append((tab_id, label, body_html))
+
+  def omit_tab(label: str, reason: str) -> None:
+    omitted_tabs.append((label, reason))
+
+  # 000_saturation
+  if saturation_phase0:
+    add_tab(
+        "tab_000_saturation",
+        "000_saturation",
+        _phase0_tab_body(output_dir, saturation_phase0),
+    )
+  else:
+    omit_tab("000_saturation", "no saturation_config is set")
+
+  # 001_total (always present; time-series chart selector requires date_col)
+  if has_date:
+    total_body = f"""        <h3>Total Results</h3>
+        <select id="sel_001" onchange="updateImg001()">
+            <option value='total_ROI_timeseries_bar'>ROI_timeseries</option>
+            <option value='total_incremental_KPI_timeseries_line'>timeseries_line</option>
+            <option value='total_incremental_KPI_timeseries_bar'>timeseries_bar</option>
+        </select>
+        <br>
+        <div id="metrics_001"></div>
+        <img id="img_001" class="chart-img" src="{get_b64('step4_consolidated_results/graph/001_total/total_ROI_timeseries_bar.png')}" onclick="expandImage(this.src)" onerror="this.style.display='none'">"""
+  else:
+    total_body = """        <h3>Total Results</h3>
+        <div id="metrics_001"></div>"""
+  add_tab("tab_001_total", "001_total", total_body)
+
+  # 002_geo
+  if has_date and has_geo:
+    add_tab(
+        "tab_002_geo",
+        "002_geo",
+        f"""        <h3>Geo Results</h3>
+        <select id="sel_002_fmt" onchange="updateImg002()">
+            <option value='ROI_timeseries'>ROI_timeseries</option>
+            <option value='timeseries_line'>timeseries_line</option>
+            <option value='timeseries_bar'>timeseries_bar</option>
+        </select>
+        <select id="sel_002_geo" onchange="updateImg002()">
+            {geo_opts}
+        </select>
+        <br>
+        <div id="metrics_002"></div>
+        <img id="img_002" class="chart-img" src="{get_b64(f'step4_consolidated_results/graph/002_geo/000_{geo_col}_ROI_comparison.png')}" onclick="expandImage(this.src)" onerror="this.style.display='none'">""",
+    )
+  else:
+    omit_tab("002_geo", geo_omit_reason)
+
+  # 003_item
+  if has_date and has_item:
+    add_tab(
+        "tab_003_item",
+        "003_item",
+        f"""        <h3>Item Results</h3>
+        <select id="sel_003_fmt" onchange="updateImg003()">
+            <option value='ROI_timeseries'>ROI_timeseries</option>
+            <option value='timeseries_line'>timeseries_line</option>
+            <option value='timeseries_bar'>timeseries_bar</option>
+        </select>
+        <select id="sel_003_item" onchange="updateImg003()">
+            {item_opts}
+        </select>
+        <br>
+        <div id="metrics_003"></div>
+        <img id="img_003" class="chart-img" src="{get_b64(f'step4_consolidated_results/graph/003_item/000_{item_col}_ROI_comparison.png')}" onclick="expandImage(this.src)" onerror="this.style.display='none'">""",
+    )
+  else:
+    omit_tab("003_item", item_omit_reason)
+
+  # 004_cate: the two CATE charts sit side by side in tiles of one width, the
+  # scatter matrix to the left of the response curves, whatever the number of
+  # treatments: the cell grid of either chart is at least as tall as wide
+  # (`plots.plot_cate_scatter_matrix`), so each fits half of the tab.  The
+  # charts are drawn with cells of one size; each tile shows its png at one
+  # common scale so their cells and fonts match on screen (the widest png
+  # fills its tile, the other takes a proportional share).
+  cate_rel_paths = [
+      "step4_consolidated_results/graph/004_cate/cate_scatter_matrix.png",
+      "step4_consolidated_results/graph/004_cate/cate_response_curves.png",
+  ]
+  cate_styles = _cate_image_widths(
+      [os.path.join(output_dir, p) for p in cate_rel_paths]
+  )
+  cate_tiles_html = "\n".join(
+      '            <div class="cate-tile">'
+      f'<img class="chart-img" style="{style}"'
+      f' src="{get_b64(rel_path)}" onclick="expandImage(this.src)"'
+      " onerror=\"this.parentNode.style.display='none'\"></div>"
+      for rel_path, style in zip(cate_rel_paths, cate_styles)
+  )
+  add_tab(
+      "tab_004_cate",
+      "004_cate",
+      f"""        <h3>CATE Estimation</h3>
+        <div class="cate-tiles">
+{cate_tiles_html}
+        </div>""",
+  )
+
+  # 005_prior: workflow.py writes one prior PNG per base treatment (lags are
+  # combined into their base channel).
+  base_treatments = list(
+      dict.fromkeys(features.split_lag(t)[0] for t in treatment_cols)
+  )
+  prior_images_html = "".join(
+      '<img class="chart-img"'
+      f' src="{get_b64(f"step4_consolidated_results/graph/005_prior/prior_distributions_{base}.png")}"'
+      ' onclick="expandImage(this.src)"'
+      " onerror=\"this.style.display='none'\">"
+      for base in base_treatments
+  )
+  add_tab(
+      "tab_005_prior",
+      "005_prior",
+      f"""        <h3>Prior Distributions</h3>
+        <select id="sel_005_trt">
+            {treatment_opts_005}
+        </select>
+        <br>
+        {prior_images_html}
+        {prior_table}""",
+  )
+
+  # 006_sensitivity
+  if has_sensitivity:
+    sens_dim_select = ""
+    if "geo" in sensitivity_scope or "item" in sensitivity_scope:
+      sens_dim_select = f"""
+        <select id="sel_006_dim" onchange="updateImgSens006()">
+            {sens_dim_opts}
+        </select>"""
+    add_tab(
+        "tab_006_sensitivity",
+        "006_sensitivity",
+        f"""        <h3>Sensitivity Analysis</h3>
+        <select id="sel_006_trt" onchange="updateImgSens006()">
+            {treatment_opts}
+        </select>{sens_dim_select}
+        <br>
+        <p id="sens_note_006" class="row-mid" style="display:none;"></p>
+        <img id="img_006" class="chart-img" src="" onclick="expandImage(this.src)" onerror="this.style.display='none'">""",
+    )
+  else:
+    omit_tab("006_sensitivity", "run_sensitivity is False")
+
+  # Non-spend treatments whose ROI outputs are eligible.
+  non_spend_treatments = [
+      t
+      for t, ttype in treatment_types.items()
+      if ttype in io.NON_SPEND_TREATMENT_TYPES
+  ]
+  non_spend_roi_omit = {
+      t: _roi_inputs_omit_reason(t, metadata, treatment_spend_cols)
+      for t in non_spend_treatments
+  }
+  has_non_spend_opt_tab = can_optimize and any(
+      reason is None for reason in non_spend_roi_omit.values()
+  )
+
+  # 007_optimization (spend treatments)
+  if has_spend and can_optimize:
+    add_tab(
+        "tab_007_optimization",
+        "007_optimization",
+        _optimization_tab_body(None, dim_opts),
+    )
+  elif has_spend:
+    omit_tab("007_optimization", opt_omit_reason)
+  elif has_non_spend_opt_tab:
+    omit_tab(
+        "007_optimization",
+        "no spend treatment; optimization is in roi_output_007_optimization",
+    )
+  else:
+    omit_tab("007_optimization", "no spend treatment")
+
+  # roi_output_001..007 per non-spend treatment
+  peak_txt = _esc(peak_month)
+  for t in non_spend_treatments:
+    roi_omit = non_spend_roi_omit[t]
+    if roi_omit is not None:
+      omit_tab(f"roi_output_001..007 ({t})", roi_omit)
+      continue
+
+    bpath = f"step4_consolidated_results/roi_output/{t}"
+    t_txt = _esc(t)
+    t_js = _js_arg(t)
+
+    if has_date:
+      add_tab(
+          f"tab_{t}_roi_output_001",
+          f"roi_output_001_time_series_charts ({t})",
+          f"""        <h3>ROI Output 001: Time Series Charts ({t_txt})</h3>
+        <select id="sel_{t_txt}_001_chart" onchange="updateImgOpt001({t_js})">
+            <option value="spend_vs_est">spend_vs_est</option>
+            <option value="sales_and_spend">sales_and_spend</option>
+        </select>
+        <select id="sel_{t_txt}_001_dim" onchange="updateImgOpt001({t_js})">
+            {dim_opts}
+        </select>
+        <br>
+        <div id="metrics_{t_txt}_001"></div>
+        <img id="img_{t_txt}_001" class="chart-img" src="" onclick="expandImage(this.src)" onerror="this.style.display='none'">""",
+      )
+      add_tab(
+          f"tab_{t}_roi_output_002",
+          f"roi_output_002_result_in_sale_periods ({t})",
+          f"""        <h3>ROI Output 002: Result in Sale Periods ({t_txt})</h3>
+        <p>peak_month = {peak_txt} in CausalWorkflowOrchestrator()</p>
+        <select id="sel_{t_txt}_002_dim" onchange="updateImgOpt002({t_js})">
+            {dim_opts}
+        </select>
+        <br>
+        <img id="img_{t_txt}_002" class="chart-img" src="" onclick="expandImage(this.src)" onerror="this.style.display='none'">""",
+      )
+      add_tab(
+          f"tab_{t}_roi_output_003",
+          f"roi_output_003_roi_by_month ({t})",
+          f"""        <h3>ROI Output 003: ROI by Month ({t_txt})</h3>
+        <p>peak_month = {peak_txt} in CausalWorkflowOrchestrator()</p>
+        <select id="sel_{t_txt}_003_dim" onchange="updateImgOpt003({t_js})">
+            {dim_opts}
+        </select>
+        <br>
+        <div id="metrics_{t_txt}_003"></div>
+        <img id="img_{t_txt}_003" class="chart-img" src="" onclick="expandImage(this.src)" onerror="this.style.display='none'">""",
+      )
+    else:
+      for num, name in (
+          ("001", "time_series_charts"),
+          ("002", "result_in_sale_periods"),
+          ("003", "roi_by_month"),
+      ):
+        omit_tab(f"roi_output_{num}_{name} ({t})", "date_col is not set")
+
+    if has_date and has_geo:
+      add_tab(
+          f"tab_{t}_roi_output_004",
+          f"roi_output_004_roi_by_geo ({t})",
+          f"""        <h3>ROI Output 004: ROI by Geo ({t_txt})</h3>
+        <select id="sel_{t_txt}_004_month" onchange="updateImgOpt004({t_js})">
+            {month_opts_1_12}
+        </select>
+        <br>
+        <img id="img_{t_txt}_004" class="chart-img" src="" onclick="expandImage(this.src)" onerror="this.style.display='none'">""",
+      )
+    else:
+      omit_tab(f"roi_output_004_roi_by_geo ({t})", geo_omit_reason)
+
+    if has_date and has_item:
+      add_tab(
+          f"tab_{t}_roi_output_005",
+          f"roi_output_005_roi_by_item ({t})",
+          f"""        <h3>ROI Output 005: ROI by Item ({t_txt})</h3>
+        <select id="sel_{t_txt}_005_month" onchange="updateImgOpt005({t_js})">
+            {month_opts_1_12}
+        </select>
+        <br>
+        <img id="img_{t_txt}_005" class="chart-img" src="" onclick="expandImage(this.src)" onerror="this.style.display='none'">""",
+      )
+    else:
+      omit_tab(f"roi_output_005_roi_by_item ({t})", item_omit_reason)
+
+    trt_prior_table = csv_to_html_table(
+        os.path.join(
+            output_dir,
+            "step4_consolidated_results",
+            "roi_output",
+            t,
+            "006_updated_prior",
+            "prior_parameters.csv",
+        )
+    )
+    add_tab(
+        f"tab_{t}_roi_output_006",
+        f"roi_output_006_updated_prior ({t})",
+        f"""        <h3>ROI Output 006: Updated Prior ({t_txt})</h3>
+        <img class="chart-img" src="{get_b64(f'{bpath}/006_updated_prior/prior_distributions_{t}.png')}" onclick="expandImage(this.src)" onerror="this.style.display='none'">
+        {trt_prior_table}""",
+    )
+
+    if can_optimize:
+      add_tab(
+          f"tab_{t}_roi_output_007",
+          f"roi_output_007_optimization ({t})",
+          _optimization_tab_body(t, dim_opts),
+      )
+    else:
+      omit_tab(f"roi_output_007_optimization ({t})", opt_omit_reason)
+
+  active_tab_id = "tab_001_total"
+  tab_footnote_html = _omitted_tabs_footnote_html(omitted_tabs)
+  tab_buttons_cls = (
+      "tab-buttons tab-buttons-after-note"
+      if tab_footnote_html
+      else "tab-buttons"
+  )
+  tab_buttons_html = "".join(
+      '        <button class="tab-button'
+      + (" active" if tab_id == active_tab_id else "")
+      + f'" onclick="openTab(event, {_js_arg(tab_id)})">'
+      + f"{_esc(label)}</button>\n"
+      for tab_id, label, _ in tabs
+  )
+  tab_contents_html = "".join(
+      f'\n    <div id="{_esc(tab_id)}" class="tab-content"'
+      + (' style="display:block;"' if tab_id == active_tab_id else "")
+      + f">\n{body}\n    </div>\n"
+      for tab_id, _, body in tabs
+  )
 
   html = f"""<!DOCTYPE html>
 <html>
@@ -1170,8 +1609,11 @@ def generate_html_report(output_dir: str) -> str | None:
         .header-bg {{ background-color: #e8f5e9; padding: 20px; border-radius: 8px; margin-bottom: 20px; }}
         .row-top {{ font-size: 32px; font-weight: bold; margin-bottom: 10px; color: #1b5e20; }}
         .row-mid {{ font-size: 16px; margin-bottom: 5px; color: #388e3c; line-height: 1.5; }}
+        .tab-footnote {{ font-size: 13px; line-height: 1.5; color: #4f6b51; margin: 14px 0 6px 0; padding: 6px 10px; background: #f1f8e9; border-left: 3px solid #66bb6a; border-radius: 0 4px 4px 0; }}
+        .tab-footnote code {{ font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; background: #e8f5e9; color: #1b5e20; padding: 1px 5px; border-radius: 3px; }}
         .tab-buttons {{ overflow: hidden; border-bottom: 2px solid #2e7d32; margin-top: 20px; }}
-        .tab-button {{ background-color: #e8f5e9; float: left; border: none; outline: none; cursor: pointer; padding: 14px 16px; font-size: 16px; font-weight: bold; color: #2e7d32; transition: 0.3s; margin-right: 5px; border-radius: 5px 5px 0 0; }}
+        .tab-buttons-after-note {{ margin-top: 8px; }}
+        .tab-button {{ background-color: #e8f5e9; float: left; border: none; outline: none; cursor: pointer; padding: 14px 16px; font-size: 16px; font-weight: bold; color: #2e7d32; transition: 0.3s; margin-right: 5px; margin-top: 4px; border-radius: 5px 5px 0 0; }}
         .tab-button:hover {{ background-color: #c8e6c9; }}
         .tab-button.active {{ background-color: #2e7d32; color: white; }}
         .tab-content {{ display: none; padding: 20px; border: 1px solid #c8e6c9; border-top: none; background-color: white; }}
@@ -1240,316 +1682,9 @@ def generate_html_report(output_dir: str) -> str | None:
         </div>
     </div>
 
-    <div class="tab-buttons">
-{phase0_button}        <button class="tab-button active" onclick="openTab(event, 'tab_001_total')">001_total</button>
-        <button class="tab-button" onclick="openTab(event, 'tab_002_geo')">002_geo</button>
-        <button class="tab-button" onclick="openTab(event, 'tab_003_item')">003_item</button>
-        <button class="tab-button" onclick="openTab(event, 'tab_004_cate')">004_cate</button>
-        <button class="tab-button" onclick="openTab(event, 'tab_005_prior')">005_prior</button>
-        <button class="tab-button" onclick="openTab(event, 'tab_006_sensitivity')">006_sensitivity</button>
-"""
-  if has_spend:
-    html += """        <button class="tab-button" onclick="openTab(event, 'tab_007_optimization')">007_optimization</button>\n"""
-
-  if has_other_treatment:
-    for t, ttype in treatment_types.items():
-      if ttype in io.NON_SPEND_TREATMENT_TYPES:
-        html += "\n" + "".join(
-            '        <button class="tab-button" onclick="openTab(event,'
-            f" {_js_arg(f'tab_{t}_roi_output_{number}')})\">"
-            f"roi_output_{number}_{name} ({_esc(t)})</button>\n"
-            for number, name in _ROI_OUTPUT_TABS
-        )
-
-  html += "    </div>\n\n"
-
-  html += f"""
-    <div id="tab_001_total" class="tab-content" style="display:block;">
-        <h3>Total Results</h3>
-        <select id="sel_001" onchange="updateImg001()">
-            <option value='total_ROI_timeseries_bar'>ROI_timeseries</option>
-            <option value='total_incremental_KPI_timeseries_line'>timeseries_line</option>
-            <option value='total_incremental_KPI_timeseries_bar'>timeseries_bar</option>
-        </select>
-        <br>
-        <div id="metrics_001"></div>
-        <img id="img_001" class="chart-img" src="{get_b64('step4_consolidated_results/graph/001_total/total_ROI_timeseries_bar.png')}" onclick="expandImage(this.src)" onerror="this.style.display='none'">
-    </div>
-"""
-
-  if geo_col and geos:
-    html += f"""
-    <div id="tab_002_geo" class="tab-content">
-        <h3>Geo Results</h3>
-        <select id="sel_002_fmt" onchange="updateImg002()">
-            <option value='ROI_timeseries'>ROI_timeseries</option>
-            <option value='timeseries_line'>timeseries_line</option>
-            <option value='timeseries_bar'>timeseries_bar</option>
-        </select>
-        <select id="sel_002_geo" onchange="updateImg002()">
-            {geo_opts}
-        </select>
-        <br>
-        <div id="metrics_002"></div>
-        <img id="img_002" class="chart-img" src="{get_b64(f'step4_consolidated_results/graph/002_geo/000_{geo_col}_ROI_comparison.png')}" onclick="expandImage(this.src)" onerror="this.style.display='none'">
-    </div>
-"""
-  else:
-    html += """
-    <div id="tab_002_geo" class="tab-content">
-        <h3>Geo Results</h3>
-        <p>No table data available.</p>
-    </div>
-"""
-
-  if item_col and items:
-    html += f"""
-    <div id="tab_003_item" class="tab-content">
-        <h3>Item Results</h3>
-        <select id="sel_003_fmt" onchange="updateImg003()">
-            <option value='ROI_timeseries'>ROI_timeseries</option>
-            <option value='timeseries_line'>timeseries_line</option>
-            <option value='timeseries_bar'>timeseries_bar</option>
-        </select>
-        <select id="sel_003_item" onchange="updateImg003()">
-            {item_opts}
-        </select>
-        <br>
-        <div id="metrics_003"></div>
-        <img id="img_003" class="chart-img" src="{get_b64(f'step4_consolidated_results/graph/003_item/000_{item_col}_ROI_comparison.png')}" onclick="expandImage(this.src)" onerror="this.style.display='none'">
-    </div>
-"""
-  else:
-    html += """
-    <div id="tab_003_item" class="tab-content">
-        <h3>Item Results</h3>
-        <p>No table data available.</p>
-    </div>
-"""
-
-  # The two CATE charts sit side by side in tiles of one width, the scatter
-  # matrix to the left of the response curves, whatever the number of
-  # treatments: the cell grid of either chart is at least as tall as wide
-  # (`plots.plot_cate_scatter_matrix`), so each fits half of the tab.  The
-  # charts are drawn with cells of one size; each tile shows its png at one
-  # common scale so their cells and fonts match on screen (the widest png
-  # fills its tile, the other takes a proportional share).
-  cate_rel_paths = [
-      "step4_consolidated_results/graph/004_cate/cate_scatter_matrix.png",
-      "step4_consolidated_results/graph/004_cate/cate_response_curves.png",
-  ]
-  cate_styles = _cate_image_widths(
-      [os.path.join(output_dir, p) for p in cate_rel_paths]
-  )
-  cate_tiles_html = "\n".join(
-      '            <div class="cate-tile">'
-      f'<img class="chart-img" style="{style}"'
-      f' src="{get_b64(rel_path)}" onclick="expandImage(this.src)"'
-      " onerror=\"this.parentNode.style.display='none'\"></div>"
-      for rel_path, style in zip(cate_rel_paths, cate_styles)
-  )
-  html += f"""
-    <div id="tab_004_cate" class="tab-content">
-        <h3>CATE Estimation</h3>
-        <div class="cate-tiles">
-{cate_tiles_html}
-        </div>
-    </div>
-"""
-
-  prior_images = []
-  for t in treatment_cols:
-    img_path = f"step4_consolidated_results/graph/005_prior/prior_distributions_{t}.png"
-    prior_images.append(
-        f'<img class="chart-img" src="{get_b64(img_path)}"'
-        ' onclick="expandImage(this.src)"'
-        " onerror=\"this.style.display='none'\">"
-    )
-  prior_images_html = "".join(prior_images)
-
-  html += f"""
-    <div id="tab_005_prior" class="tab-content">
-        <h3>Prior Distributions</h3>
-        <select id="sel_005_trt">
-            {treatment_opts_005}
-        </select>
-        <br>
-        {prior_images_html}
-        {prior_table}
-    </div>
-"""
-
-  html += f"""
-    <div id="tab_006_sensitivity" class="tab-content">
-        <h3>Sensitivity Analysis</h3>
-        <select id="sel_006_trt" onchange="updateImgSens006()">
-            {treatment_opts}
-        </select>
-"""
-  if "geo" in sensitivity_scope or "item" in sensitivity_scope:
-    html += f"""
-        <select id="sel_006_dim" onchange="updateImgSens006()">
-            {sens_dim_opts}
-        </select>
-"""
-  html += """
-        <br>
-        <p id="sens_note_006" class="row-mid" style="display:none;"></p>
-        <img id="img_006" class="chart-img" src="" onclick="expandImage(this.src)" onerror="this.style.display='none'">
-    </div>
-"""
-
-  if saturation_phase0:
-    html += _phase0_tab_html(output_dir, saturation_phase0)
-
-  if has_spend:
-    html += """
-    <div id="tab_007_optimization" class="tab-content">
-        <h3>Optimization</h3>
-"""
-    if len(treatment_cols) > 1:
-      html += (
-          "<p>Optimization for multiple treatments is currently not available"
-          " in doubleml-pipeline.</p>\n"
-      )
-    elif not optimization:
-      html += (
-          "<p>Optimization is skipped because 'optimize' is set to False.</p>\n"
-      )
-    else:
-      # Same structure as the roi_output_007_optimization (<treatment>) tab:
-      # selector, descriptive metrics, the spend_vs_est chart (simple
-      # optimizer), the original-vs-optimal treatment chart (saturation
-      # optimizer only), the <outcome> chart (both optimizers: observed vs
-      # projected outcome), the before / after charts (spend, incremental
-      # effect, ROI and -- when a gross margin was given -- incremental gross
-      # profit) and the yearly matrix.  Every image is hidden when its file
-      # does not exist.
-      html += f"""
-        <select id="sel_007_dim" onchange="updateImgOpt007_main()">
-            {dim_opts}
-        </select>
-"""
-      html += """
-        <br>
-        <div id="opt_metrics_007_main"></div>
-        <img id="img_007_spend_vs_est" class="chart-img" src="" onclick="expandImage(this.src)" onerror="this.style.display='none'">
-        <img id="img_007_treatment" class="chart-img" src="" onclick="expandImage(this.src)" onerror="this.style.display='none'">
-        <img id="img_007_outcome" class="chart-img" src="" onclick="expandImage(this.src)" onerror="this.style.display='none'">
-        <img id="img_007_before_after" class="chart-img" src="" onclick="expandImage(this.src)" onerror="this.style.display='none'">
-        <img id="img_007_incremental_before_after" class="chart-img" src="" onclick="expandImage(this.src)" onerror="this.style.display='none'">
-        <img id="img_007_roi_before_after" class="chart-img" src="" onclick="expandImage(this.src)" onerror="this.style.display='none'">
-        <img id="img_007_profit_before_after" class="chart-img" src="" onclick="expandImage(this.src)" onerror="this.style.display='none'">
-        <div id="yearly_matrix_007_main"></div>
-"""
-    html += "    </div>\n"
-
-  if has_other_treatment:
-    peak_txt = _esc(peak_month)
-    for t, ttype in treatment_types.items():
-      if ttype in io.NON_SPEND_TREATMENT_TYPES:
-        bpath = f"step4_consolidated_results/roi_output/{t}"
-        # The treatment name as HTML text / attribute value (ids, titles) and
-        # as the argument of the inline handlers.
-        t_txt = _esc(t)
-        t_js = _js_arg(t)
-
-        trt_prior_table = csv_to_html_table(
-            os.path.join(
-                output_dir,
-                "step4_consolidated_results",
-                "roi_output",
-                t,
-                "006_updated_prior",
-                "prior_parameters.csv",
-            )
-        )
-
-        html += f"""
-    <div id="tab_{t_txt}_roi_output_001" class="tab-content">
-        <h3>ROI Output 001: Time Series Charts ({t_txt})</h3>
-        <select id="sel_{t_txt}_001_chart" onchange="updateImgOpt001({t_js})">
-            <option value="spend_vs_est">spend_vs_est</option>
-            <option value="sales_and_spend">sales_and_spend</option>
-        </select>
-        <select id="sel_{t_txt}_001_dim" onchange="updateImgOpt001({t_js})">
-            {dim_opts}
-        </select>
-        <br>
-        <div id="metrics_{t_txt}_001"></div>
-        <img id="img_{t_txt}_001" class="chart-img" src="" onclick="expandImage(this.src)" onerror="this.style.display='none'">
-    </div>
-"""
-        html += f"""
-    <div id="tab_{t_txt}_roi_output_002" class="tab-content">
-        <h3>ROI Output 002: Result in Sale Periods ({t_txt})</h3>
-        <p>peak_month = {peak_txt} in CausalWorkflowOrchestrator()</p>
-        <select id="sel_{t_txt}_002_dim" onchange="updateImgOpt002({t_js})">
-            {dim_opts}
-        </select>
-        <br>
-        <img id="img_{t_txt}_002" class="chart-img" src="" onclick="expandImage(this.src)" onerror="this.style.display='none'">
-    </div>
-"""
-        html += f"""
-    <div id="tab_{t_txt}_roi_output_003" class="tab-content">
-        <h3>ROI Output 003: ROI by Month ({t_txt})</h3>
-        <p>peak_month = {peak_txt} in CausalWorkflowOrchestrator()</p>
-        <select id="sel_{t_txt}_003_dim" onchange="updateImgOpt003({t_js})">
-            {dim_opts}
-        </select>
-        <br>
-        <div id="metrics_{t_txt}_003"></div>
-        <img id="img_{t_txt}_003" class="chart-img" src="" onclick="expandImage(this.src)" onerror="this.style.display='none'">
-    </div>
-"""
-        if geo_col:
-          html += f"""
-    <div id="tab_{t_txt}_roi_output_004" class="tab-content">
-        <h3>ROI Output 004: ROI by Geo ({t_txt})</h3>
-        <select id="sel_{t_txt}_004_month" onchange="updateImgOpt004({t_js})">
-            {month_opts_1_12}
-        </select>
-        <br>
-        <img id="img_{t_txt}_004" class="chart-img" src="" onclick="expandImage(this.src)" onerror="this.style.display='none'">
-    </div>
-"""
-        if item_col:
-          html += f"""
-    <div id="tab_{t_txt}_roi_output_005" class="tab-content">
-        <h3>ROI Output 005: ROI by Item ({t_txt})</h3>
-        <select id="sel_{t_txt}_005_month" onchange="updateImgOpt005({t_js})">
-            {month_opts_1_12}
-        </select>
-        <br>
-        <img id="img_{t_txt}_005" class="chart-img" src="" onclick="expandImage(this.src)" onerror="this.style.display='none'">
-    </div>
-"""
-        html += f"""
-    <div id="tab_{t_txt}_roi_output_006" class="tab-content">
-        <h3>ROI Output 006: Updated Prior ({t_txt})</h3>
-        <img class="chart-img" src="{get_b64(f'{bpath}/006_updated_prior/prior_distributions_{t}.png')}" onclick="expandImage(this.src)" onerror="this.style.display='none'">
-        {trt_prior_table}
-    </div>
-"""
-        html += f"""
-    <div id="tab_{t_txt}_roi_output_007" class="tab-content">
-        <h3>ROI Output 007: Optimization ({t_txt})</h3>
-        <select id="sel_{t_txt}_007_dim" onchange="updateImgOpt007({t_js})">
-            {dim_opts}
-        </select>
-        <br>
-        <div id="opt_metrics_{t_txt}_007"></div>
-        <img id="img_{t_txt}_007" class="chart-img" src="" onclick="expandImage(this.src)" onerror="this.style.display='none'">
-        <img id="img_{t_txt}_007_treatment" class="chart-img" src="" onclick="expandImage(this.src)" onerror="this.style.display='none'">
-        <img id="img_{t_txt}_007_outcome" class="chart-img" src="" onclick="expandImage(this.src)" onerror="this.style.display='none'">
-        <img id="img_{t_txt}_007_before_after" class="chart-img" src="" onclick="expandImage(this.src)" onerror="this.style.display='none'">
-        <img id="img_{t_txt}_007_incremental_before_after" class="chart-img" src="" onclick="expandImage(this.src)" onerror="this.style.display='none'">
-        <img id="img_{t_txt}_007_roi_before_after" class="chart-img" src="" onclick="expandImage(this.src)" onerror="this.style.display='none'">
-        <img id="img_{t_txt}_007_profit_before_after" class="chart-img" src="" onclick="expandImage(this.src)" onerror="this.style.display='none'">
-        <div id="yearly_matrix_{t_txt}_007"></div>
-    </div>
-"""
+{tab_footnote_html}    <div class="{tab_buttons_cls}">
+{tab_buttons_html}    </div>
+{tab_contents_html}"""
 
   image_dict_json = _json_for_script(image_dict)
   geo_index_json = _json_for_script(geo_index_map)
@@ -1930,6 +2065,8 @@ def generate_html_report(output_dir: str) -> str | None:
         window.addEventListener('resize', function() {{ fitYearlyMatricesIn(document); }});
 
         function openTab(evt, tabName) {{
+            var opened = document.getElementById(tabName);
+            if (!opened) return;
             var i, tabcontent, tablinks;
             tabcontent = document.getElementsByClassName("tab-content");
             for (i = 0; i < tabcontent.length; i++) {{
@@ -1939,7 +2076,6 @@ def generate_html_report(output_dir: str) -> str | None:
             for (i = 0; i < tablinks.length; i++) {{
                 tablinks[i].className = tablinks[i].className.replace(" active", "");
             }}
-            var opened = document.getElementById(tabName);
             opened.style.display = "block";
             evt.currentTarget.className += " active";
             // The matrix was rendered while the tab was hidden (width 0).
@@ -2158,7 +2294,7 @@ def generate_html_report(output_dir: str) -> str | None:
             var selects = document.getElementsByTagName('select');
             for(var i=0; i<selects.length; i++) {
                 if (selects[i].id.indexOf('sel_') === 0 && selects[i].onchange) {
-                    if (selects[i].id !== 'sel_001' && selects[i].id !== 'sel_002_fmt' && selects[i].id !== 'sel_002_geo' && selects[i].id !== 'sel_003_fmt' && selects[i].id !== 'sel_003_item' && selects[i].id !== 'sel_005_trt' && selects[i].id !== 'sel_006_trt' && selects[i].id !== 'sel_007_geo') {
+                    if (selects[i].id !== 'sel_001' && selects[i].id !== 'sel_002_fmt' && selects[i].id !== 'sel_002_geo' && selects[i].id !== 'sel_003_fmt' && selects[i].id !== 'sel_003_item' && selects[i].id !== 'sel_005_trt' && selects[i].id !== 'sel_006_trt' && selects[i].id !== 'sel_007_dim') {
                         selects[i].onchange();
                     }
                 }

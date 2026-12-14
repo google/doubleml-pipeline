@@ -2158,9 +2158,12 @@ Modeling (MMM) platforms like LightweightMMM.
 Writes the Phase 4 ROI chart set of one non-`spend` treatment (the
 orchestrator calls it with `out_dir =
 step4_consolidated_results/roi_output/<treatment>/`), for the total, every
-geo and every item: `001_time_series_charts/`,
-`002_result_in_sale_periods/`, `003_roi_by_month/`, `004_roi_by_geo/` and,
-with `item_col`, `005_roi_by_item/`. The confidence-band columns
+geo and every item when `date_col` is present: `001_time_series_charts/`,
+`002_result_in_sale_periods/`, `003_roi_by_month/`, with `geo_col` (and
+non-empty geo values) `004_roi_by_geo/`, and with `item_col` (and non-empty
+item values) `005_roi_by_item/`. Missing `date_col` or unconfigured
+`geo_col` / `item_col` skip creating both the directory and PNGs. The
+confidence-band columns
 `<est_col>_2.5%` / `<est_col>_97.5%` are used when present. The year × …
 matrices (`002`–`005`) cover only the last three calendar years of the data;
 `004` / `005` write one matrix for all months plus one per calendar month
@@ -2351,11 +2354,26 @@ prior parameters, the optimization metrics and yearly summary (of
 `step0_saturation[/<treatment>]/summary_alpha_selection.json` together with
 the Phase 0 PNGs.
 
-**Tabs:** `000_saturation` (when `metadata["saturation_phase0"]` is
-non-empty), `001_total`, `002_geo`, `003_item`, `004_cate`, `005_prior`,
-`006_sensitivity`, `007_optimization` (when some treatment type is `spend`),
-and `roi_output_001_time_series_charts (<t>)` … `roi_output_007_optimization
-(<t>)` per non-`spend` treatment.
+**Tabs:** Every visible tab is registered once so its button and panel IDs
+always match: `000_saturation` (when `metadata["saturation_phase0"]` is
+non-empty), `001_total` (time-series selector and chart when `date_col` is
+set), `002_geo` (when `date_col`, `geo_col` and `geos` are non-empty),
+`003_item` (when `date_col`, `item_col` and `items` are non-empty),
+`004_cate`, `005_prior` (one chart per base treatment, excluding lag
+suffixes), `006_sensitivity` (when `metadata["run_sensitivity"]` is `True`,
+falling back to the presence of `graph/006_sensitivity/` PNGs for older
+metadata), `007_optimization` (when some treatment type is `spend`,
+`optimize=True`, and there is a single treatment), and per non-`spend`
+treatment with both `treatment_spend_cols` and `sales_col` (for older metadata
+without `sales_col`, `treatment_spend_cols` only):
+`roi_output_001_time_series_charts (<t>)` … `roi_output_003_roi_by_month (<t>)`
+(when `date_col` is set), `roi_output_004_roi_by_geo (<t>)` (when `date_col`,
+`geo_col` and `geos` are non-empty), `roi_output_005_roi_by_item (<t>)` (when
+`date_col`, `item_col` and `items` are non-empty),
+`roi_output_006_updated_prior (<t>)`, and `roi_output_007_optimization (<t>)`
+(when `optimize=True` and there is a single treatment). Whenever any tab
+(including `000_saturation`) is omitted, a single-line note directly above the
+tab bar lists the omitted tabs grouped by reason.
 
 **Header:** the light green box above the tabs lists the run's columns and
 model settings; its last rows are the CATE settings (`CATE Structure`,

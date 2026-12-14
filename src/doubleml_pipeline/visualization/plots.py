@@ -2242,7 +2242,6 @@ def generate_roi_charts(
   # 1. Subdir: 001_time_series_charts
   # -------------------------------------------------------------------
   dir1 = os.path.join(out_dir, '001_time_series_charts')
-  os.makedirs(dir1, exist_ok=True)
 
   agg_dict = {
       col: 'sum'
@@ -2256,6 +2255,7 @@ def generate_roi_charts(
       agg_dict[upper_col] = 'sum'
 
   if date_col in df_work.columns:
+    os.makedirs(dir1, exist_ok=True)
     for level_type, level_val in levels_list:
       if level_type == 'total':
         chart_df = df_work
@@ -2390,9 +2390,9 @@ def generate_roi_charts(
   # 2. Subdir: 002_result_in_sale_periods (Time Series Matrix)
   # -------------------------------------------------------------------
   dir2 = os.path.join(out_dir, '002_result_in_sale_periods')
-  os.makedirs(dir2, exist_ok=True)
 
   if date_col in df_work.columns:
+    os.makedirs(dir2, exist_ok=True)
     for level_type, level_val in levels_list:
       if level_type == 'total':
         sub_df_all = df_work
@@ -2540,9 +2540,9 @@ def generate_roi_charts(
   # 3. Subdir: 003_roi_by_month (Monthly Stats Matrix)
   # -------------------------------------------------------------------
   dir3 = os.path.join(out_dir, '003_roi_by_month')
-  os.makedirs(dir3, exist_ok=True)
 
   if date_col in df_work.columns:
+    os.makedirs(dir3, exist_ok=True)
     for level_type, level_val in levels_list:
 
       if level_type == 'total':
@@ -2689,12 +2689,22 @@ def generate_roi_charts(
       plt.close()
 
   # -------------------------------------------------------------------
-  # 4. Subdir: 004_roi_by_geo (Geo Stats Matrix)
+  # 4 & 5. Subdirs: 004_roi_by_geo and 005_roi_by_item (Entity Stats Matrix)
   # -------------------------------------------------------------------
-  dir4 = os.path.join(out_dir, '004_roi_by_geo')
-  os.makedirs(dir4, exist_ok=True)
+  for entity_col, subdir_name, dim_title, dim_slug in (
+      (geo_col, '004_roi_by_geo', 'Geo', 'geo'),
+      (item_col, '005_roi_by_item', 'Item', 'item'),
+  ):
+    if not (
+        entity_col
+        and entity_col in df_work.columns
+        and not df_work[entity_col].dropna().empty
+        and date_col in df_work.columns
+    ):
+      continue
+    entity_dir = os.path.join(out_dir, subdir_name)
+    os.makedirs(entity_dir, exist_ok=True)
 
-  if date_col in df_work.columns:
     months_list = [None] + list(range(1, 13))
     for month_val in months_list:
       if month_val is None:
@@ -2716,55 +2726,44 @@ def generate_roi_charts(
       )
       fig.suptitle(
           f'[{title_prefix}] Promo ROI = Incremental KPI / Promo Spend and'
-          ' Percentage Metrics by Geo',
+          f' Percentage Metrics by {dim_title}',
           fontsize=24,
       )
 
       for row_idx, y in enumerate(years):
         year_df = month_df[month_df[date_col].dt.year == y]
-        if geo_col and geo_col in year_df.columns:
-          geo_agg = (
-              year_df.groupby(geo_col, as_index=False, observed=False)
-              .agg({sales_col: 'sum', spend_col: 'sum', est_col: 'sum'})
-              .sort_values(geo_col)
-          )
-          geos = geo_agg[geo_col].astype(str).values
-          geo_spend = geo_agg[spend_col].values
-          geo_sales = geo_agg[sales_col].values
-          geo_est = geo_agg[est_col].values
-        else:
-          geos = np.array(['All'])
-          geo_spend = np.array(
-              [year_df[spend_col].sum()] if not year_df.empty else [0.0]
-          )
-          geo_sales = np.array(
-              [year_df[sales_col].sum()] if not year_df.empty else [0.0]
-          )
-          geo_est = np.array(
-              [year_df[est_col].sum()] if not year_df.empty else [0.0]
-          )
-        geo_spend_pct = np.divide(
-            geo_spend,
-            geo_sales,
-            out=np.zeros_like(geo_spend, dtype=float),
-            where=geo_sales != 0,
+        entity_agg = (
+            year_df.groupby(entity_col, as_index=False, observed=False)
+            .agg({sales_col: 'sum', spend_col: 'sum', est_col: 'sum'})
+            .sort_values(entity_col)
         )
-        geo_inc_pct = np.divide(
-            geo_est,
-            geo_sales,
-            out=np.zeros_like(geo_est, dtype=float),
-            where=geo_sales != 0,
+        entities = entity_agg[entity_col].astype(str).values
+        entity_spend = entity_agg[spend_col].values
+        entity_sales = entity_agg[sales_col].values
+        entity_est = entity_agg[est_col].values
+
+        entity_spend_pct = np.divide(
+            entity_spend,
+            entity_sales,
+            out=np.zeros_like(entity_spend, dtype=float),
+            where=entity_sales != 0,
         )
-        geo_roi = np.divide(
-            geo_est,
-            geo_spend,
-            out=np.zeros_like(geo_est, dtype=float),
-            where=geo_spend != 0,
+        entity_inc_pct = np.divide(
+            entity_est,
+            entity_sales,
+            out=np.zeros_like(entity_est, dtype=float),
+            where=entity_sales != 0,
+        )
+        entity_roi = np.divide(
+            entity_est,
+            entity_spend,
+            out=np.zeros_like(entity_est, dtype=float),
+            where=entity_spend != 0,
         )
 
-        o_total_spend = geo_spend.sum()
-        o_total_sales = geo_sales.sum()
-        o_total_est = geo_est.sum()
+        o_total_spend = entity_spend.sum()
+        o_total_sales = entity_sales.sum()
+        o_total_est = entity_est.sum()
 
         o_spend_pct = (
             o_total_spend / o_total_sales if o_total_sales > 0 else 0.0
@@ -2772,12 +2771,12 @@ def generate_roi_charts(
         o_inc_pct = o_total_est / o_total_sales if o_total_sales > 0 else 0.0
         o_roi = o_total_est / o_total_spend if o_total_spend > 0 else 0.0
 
-        wrapped_geos = [textwrap.fill(str(g), width=15) for g in geos]
-        x_pos = np.arange(len(geos))
+        wrapped_entities = [textwrap.fill(str(v), width=15) for v in entities]
+        x_pos = np.arange(len(entities))
 
         # Col 0: Promo Spend % of Sales
         ax0 = axes[row_idx, 0]
-        ax0.bar(x_pos, geo_spend_pct, color='darkblue', alpha=0.6)
+        ax0.bar(x_pos, entity_spend_pct, color='darkblue', alpha=0.6)
         ax0.axhline(
             o_spend_pct,
             color='darkorange',
@@ -2787,16 +2786,18 @@ def generate_roi_charts(
         )
         ax0.yaxis.set_major_formatter(mtick.PercentFormatter(1.0))
         ax0.set_xticks(x_pos)
-        ax0.set_xticklabels(wrapped_geos, rotation=90, ha='center', fontsize=12)
+        ax0.set_xticklabels(
+            wrapped_entities, rotation=90, ha='center', fontsize=12
+        )
         ax0.set_title(f'Year {y}: Promo Spend % of Sales', fontsize=18)
         ax0.set_ylabel('Percentage (%)', fontsize=16)
-        ax0.set_xlabel(geo_col if geo_col else 'Geo', fontsize=16)
+        ax0.set_xlabel(entity_col, fontsize=16)
         ax0.legend(loc='upper right', fontsize=12)
         ax0.grid(True, alpha=0.3)
 
         # Col 1: Incremental Sales % of Sales
         ax1 = axes[row_idx, 1]
-        ax1.bar(x_pos, geo_inc_pct, color='darkblue', alpha=0.6)
+        ax1.bar(x_pos, entity_inc_pct, color='darkblue', alpha=0.6)
         ax1.axhline(
             o_inc_pct,
             color='darkorange',
@@ -2806,16 +2807,18 @@ def generate_roi_charts(
         )
         ax1.yaxis.set_major_formatter(mtick.PercentFormatter(1.0))
         ax1.set_xticks(x_pos)
-        ax1.set_xticklabels(wrapped_geos, rotation=90, ha='center', fontsize=12)
+        ax1.set_xticklabels(
+            wrapped_entities, rotation=90, ha='center', fontsize=12
+        )
         ax1.set_title(f'Year {y}: Incremental Sales % of Sales', fontsize=18)
         ax1.set_ylabel('Percentage (%)', fontsize=16)
-        ax1.set_xlabel(geo_col if geo_col else 'Geo', fontsize=16)
+        ax1.set_xlabel(entity_col, fontsize=16)
         ax1.legend(loc='upper right', fontsize=12)
         ax1.grid(True, alpha=0.3)
 
         # Col 2: Promo ROI
         ax2 = axes[row_idx, 2]
-        ax2.bar(x_pos, geo_roi, color='darkblue', alpha=0.6)
+        ax2.bar(x_pos, entity_roi, color='darkblue', alpha=0.6)
         ax2.axhline(
             o_roi,
             color='darkorange',
@@ -2824,170 +2827,23 @@ def generate_roi_charts(
             label=f'Overall Total ({o_roi:.2f})',
         )
         ax2.set_xticks(x_pos)
-        ax2.set_xticklabels(wrapped_geos, rotation=90, ha='center', fontsize=12)
+        ax2.set_xticklabels(
+            wrapped_entities, rotation=90, ha='center', fontsize=12
+        )
         ax2.set_title(
             f'Year {y}: Promo ROI = Incremental KPI / Promo Spend', fontsize=18
         )
         ax2.set_ylabel('ROI', fontsize=16)
-        ax2.set_xlabel(geo_col if geo_col else 'Geo', fontsize=16)
+        ax2.set_xlabel(entity_col, fontsize=16)
         ax2.legend(loc='upper right', fontsize=12)
         ax2.grid(True, alpha=0.3)
 
       plt.tight_layout(rect=[0, 0.03, 1, 0.95])
       plt.savefig(
-          os.path.join(dir4, f'{prefix}_roi_by_geo_matrix.png'), dpi=200
+          os.path.join(entity_dir, f'{prefix}_roi_by_{dim_slug}_matrix.png'),
+          dpi=200,
       )
       plt.close()
-  # -------------------------------------------------------------------
-  # 5. Subdir: 005_roi_by_item (Item Stats Matrix)
-  # -------------------------------------------------------------------
-  if item_col and item_col in df_work.columns:
-    dir5 = os.path.join(out_dir, '005_roi_by_item')
-    os.makedirs(dir5, exist_ok=True)
-
-    if date_col in df_work.columns:
-      months_list = [None] + list(range(1, 13))
-      for month_val in months_list:
-        if month_val is None:
-          month_df = df_work
-          prefix = 'total'
-          title_prefix = 'Total (All Months)'
-        else:
-          month_df = df_work[df_work[date_col].dt.month == month_val]
-          prefix = f'month_{month_val}'
-          title_prefix = f'Month {month_val}'
-
-        if month_df.empty:
-          continue
-
-        nrows = len(years)
-        ncols = 3
-        fig, axes = plt.subplots(
-            nrows, ncols, figsize=(28, 6 * nrows), sharey='col', squeeze=False
-        )
-        fig.suptitle(
-            f'[{title_prefix}] Promo ROI = Incremental KPI / Promo Spend and'
-            ' Percentage Metrics by Item',
-            fontsize=24,
-        )
-
-        for row_idx, y in enumerate(years):
-          year_df = month_df[month_df[date_col].dt.year == y]
-          item_agg = (
-              year_df.groupby(item_col, as_index=False, observed=False)
-              .agg({sales_col: 'sum', spend_col: 'sum', est_col: 'sum'})
-              .sort_values(item_col)
-          )
-          items = item_agg[item_col].astype(str).values
-          item_spend = item_agg[spend_col].values
-          item_sales = item_agg[sales_col].values
-          item_est = item_agg[est_col].values
-
-          item_spend_pct = np.divide(
-              item_spend,
-              item_sales,
-              out=np.zeros_like(item_spend, dtype=float),
-              where=item_sales != 0,
-          )
-          item_inc_pct = np.divide(
-              item_est,
-              item_sales,
-              out=np.zeros_like(item_est, dtype=float),
-              where=item_sales != 0,
-          )
-          item_roi = np.divide(
-              item_est,
-              item_spend,
-              out=np.zeros_like(item_est, dtype=float),
-              where=item_spend != 0,
-          )
-
-          o_total_spend = item_spend.sum()
-          o_total_sales = item_sales.sum()
-          o_total_est = item_est.sum()
-
-          o_spend_pct = (
-              o_total_spend / o_total_sales if o_total_sales > 0 else 0.0
-          )
-          o_inc_pct = o_total_est / o_total_sales if o_total_sales > 0 else 0.0
-          o_roi = o_total_est / o_total_spend if o_total_spend > 0 else 0.0
-
-          wrapped_items = [
-              textwrap.fill(str(i_val), width=15) for i_val in items
-          ]
-          x_pos = np.arange(len(items))
-
-          # Col 0: Promo Spend % of Sales
-          ax0 = axes[row_idx, 0]
-          ax0.bar(x_pos, item_spend_pct, color='darkblue', alpha=0.6)
-          ax0.axhline(
-              o_spend_pct,
-              color='darkorange',
-              linestyle=':',
-              linewidth=3,
-              label=f'Overall Total ({o_spend_pct:.1%})',
-          )
-          ax0.yaxis.set_major_formatter(mtick.PercentFormatter(1.0))
-          ax0.set_xticks(x_pos)
-          ax0.set_xticklabels(
-              wrapped_items, rotation=90, ha='center', fontsize=12
-          )
-          ax0.set_title(f'Year {y}: Promo Spend % of Sales', fontsize=18)
-          ax0.set_ylabel('Percentage (%)', fontsize=16)
-          ax0.set_xlabel(item_col, fontsize=16)
-          ax0.legend(loc='upper right', fontsize=12)
-          ax0.grid(True, alpha=0.3)
-
-          # Col 1: Incremental Sales % of Sales
-          ax1 = axes[row_idx, 1]
-          ax1.bar(x_pos, item_inc_pct, color='darkblue', alpha=0.6)
-          ax1.axhline(
-              o_inc_pct,
-              color='darkorange',
-              linestyle=':',
-              linewidth=3,
-              label=f'Overall Total ({o_inc_pct:.1%})',
-          )
-          ax1.yaxis.set_major_formatter(mtick.PercentFormatter(1.0))
-          ax1.set_xticks(x_pos)
-          ax1.set_xticklabels(
-              wrapped_items, rotation=90, ha='center', fontsize=12
-          )
-          ax1.set_title(f'Year {y}: Incremental Sales % of Sales', fontsize=18)
-          ax1.set_ylabel('Percentage (%)', fontsize=16)
-          ax1.set_xlabel(item_col, fontsize=16)
-          ax1.legend(loc='upper right', fontsize=12)
-          ax1.grid(True, alpha=0.3)
-
-          # Col 2: Promo ROI
-          ax2 = axes[row_idx, 2]
-          ax2.bar(x_pos, item_roi, color='darkblue', alpha=0.6)
-          ax2.axhline(
-              o_roi,
-              color='darkorange',
-              linestyle=':',
-              linewidth=3,
-              label=f'Overall Total ({o_roi:.2f})',
-          )
-          ax2.set_xticks(x_pos)
-          ax2.set_xticklabels(
-              wrapped_items, rotation=90, ha='center', fontsize=12
-          )
-          ax2.set_title(
-              f'Year {y}: Promo ROI = Incremental KPI / Promo Spend',
-              fontsize=18,
-          )
-          ax2.set_ylabel('ROI', fontsize=16)
-          ax2.set_xlabel(item_col, fontsize=16)
-          ax2.legend(loc='upper right', fontsize=12)
-          ax2.grid(True, alpha=0.3)
-
-        plt.tight_layout(rect=[0, 0.03, 1, 0.95])
-        plt.savefig(
-            os.path.join(dir5, f'{prefix}_roi_by_item_matrix.png'),
-            dpi=200,
-        )
-        plt.close()
 
 
 # ---------------------------------------------------------------------------

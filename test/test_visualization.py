@@ -77,6 +77,80 @@ class PlotsTest(unittest.TestCase):
 
     mock_savefig.assert_called_once()
 
+  def test_generate_roi_charts_matches_configured_dimensions(self):
+    """Generates only the ROI chart subdirectories whose columns exist."""
+    df = pd.DataFrame({
+        "date": pd.to_datetime(["2024-01-01", "2024-01-08"]),
+        "geo": ["East", "West"],
+        "item": ["Tea", "Coffee"],
+        "sales": [100.0, 120.0],
+        "spend": [10.0, 15.0],
+        "est": [20.0, 30.0],
+    })
+    with tempfile.TemporaryDirectory() as tmp:
+      out_no_dims = os.path.join(tmp, "no_dims")
+      plots.generate_roi_charts(
+          df,
+          date_col="date",
+          geo_col=None,
+          sales_col="sales",
+          spend_col="spend",
+          est_col="est",
+          out_dir=out_no_dims,
+          item_col=None,
+      )
+      self.assertEqual(
+          sorted(os.listdir(out_no_dims)),
+          [
+              "001_time_series_charts",
+              "002_result_in_sale_periods",
+              "003_roi_by_month",
+          ],
+      )
+
+      out_both = os.path.join(tmp, "both_dims")
+      plots.generate_roi_charts(
+          df,
+          date_col="date",
+          geo_col="geo",
+          sales_col="sales",
+          spend_col="spend",
+          est_col="est",
+          out_dir=out_both,
+          item_col="item",
+      )
+      self.assertEqual(
+          sorted(os.listdir(out_both)),
+          [
+              "001_time_series_charts",
+              "002_result_in_sale_periods",
+              "003_roi_by_month",
+              "004_roi_by_geo",
+              "005_roi_by_item",
+          ],
+      )
+      self.assertIn(
+          "total_roi_by_geo_matrix.png",
+          os.listdir(os.path.join(out_both, "004_roi_by_geo")),
+      )
+      self.assertIn(
+          "total_roi_by_item_matrix.png",
+          os.listdir(os.path.join(out_both, "005_roi_by_item")),
+      )
+
+      out_no_date = os.path.join(tmp, "no_date")
+      plots.generate_roi_charts(
+          df,
+          date_col=None,
+          geo_col="geo",
+          sales_col="sales",
+          spend_col="spend",
+          est_col="est",
+          out_dir=out_no_date,
+          item_col="item",
+      )
+      self.assertFalse(os.path.exists(out_no_date))
+
   @mock.patch("matplotlib.pyplot.close")
   @mock.patch("matplotlib.pyplot.savefig")
   def test_plot_alpha_profile_two_panels_by_default(
@@ -1505,7 +1579,18 @@ class GenerateHtmlReportTest(unittest.TestCase):
     }).to_csv(os.path.join(step4, "consolidated_3b_summary.csv"), index=False)
 
   @staticmethod
-  def _header_rows(html):
+  def _header_block(html):
+    """The ``<div class="header-bg">...</div>`` section of the HTML report."""
+    start = html.index('<div class="header-bg">')
+    end = min(
+        html.find(marker, start)
+        for marker in ('<div class="tab-footnote">', '<div class="tab-buttons')
+        if html.find(marker, start) != -1
+    )
+    return html[start:end]
+
+  @classmethod
+  def _header_rows(cls, html):
     """The ``<strong>label:</strong> value`` rows of the header box, in order.
 
     Args:
@@ -1515,18 +1600,17 @@ class GenerateHtmlReportTest(unittest.TestCase):
       ``(label, value)`` of every row as the reader sees them (character
       references such as ``&gt;`` decoded).
     """
-    start = html.index('class="header-bg"')
-    end = html.index('class="tab-buttons"', start)
     rows = re.findall(
-        r"<strong>([^<]+):</strong> ([^<]*?) ?(?:<br>|\n)", html[start:end]
+        r"<strong>([^<]+):</strong> ([^<]*?) ?(?:<br>|\n)",
+        cls._header_block(html),
     )
     return [
         (html_lib.unescape(label), html_lib.unescape(value))
         for label, value in rows
     ]
 
-  @staticmethod
-  def _header_lines(html):
+  @classmethod
+  def _header_lines(cls, html):
     """The rows of the header box as the reader sees them.
 
     Args:
@@ -1536,14 +1620,43 @@ class GenerateHtmlReportTest(unittest.TestCase):
       The text of every row (tags removed, character references decoded,
       spaces collapsed), in order.
     """
-    start = html.index('<div class="header-bg">')
-    end = html.index('<div class="tab-buttons">', start)
     lines = []
-    for row in re.split(r"<br>|</div>", html[start:end]):
+    for row in re.split(r"<br>|</div>", cls._header_block(html)):
       text = " ".join(re.sub(r"<[^>]+>", "", row).split())
       if text:
         lines.append(html_lib.unescape(text))
     return lines
+
+  @staticmethod
+  def _tab_buttons_and_divs(html):
+    """Returns ``(button_ids, button_labels, div_ids)`` in report order."""
+    button_ids, button_labels = [], []
+    for match in re.finditer(
+        r'<button class="tab-button[^"]*" onclick="openTab\(event,'
+        r' ([^)]+)\)">([^<]+)</button>',
+        html,
+    ):
+      raw_arg = html_lib.unescape(match.group(1)).strip()
+      button_ids.append(json.loads(raw_arg))
+      button_labels.append(html_lib.unescape(match.group(2)))
+    div_ids = [
+        html_lib.unescape(value)
+        for value in re.findall(
+            r'<div id="([^"]*)" class="tab-content"', html
+        )
+    ]
+    return button_ids, button_labels, div_ids
+
+  @staticmethod
+  def _footnote_text(html):
+    """Plain text of the omitted-tabs footnote, or None when absent."""
+    match = re.search(
+        r'<div class="tab-footnote">(.*?)</div>', html, re.DOTALL
+    )
+    if match is None:
+      return None
+    text = re.sub(r"<[^>]+>", "", match.group(1))
+    return " ".join(html_lib.unescape(text).split())
 
   def test_generates_report_without_ai_assistant_tab(self):
     """Generates the HTML report without any AI Assistant elements."""
@@ -1675,6 +1788,7 @@ class GenerateHtmlReportTest(unittest.TestCase):
         "geos": ["East", "West"],
         "item_col": "product",
         "items": ["tea"],
+        "run_sensitivity": True,
     }
 
     def entries(sensitivity_scope):
@@ -2477,6 +2591,14 @@ class GenerateHtmlReportTest(unittest.TestCase):
         for value in re.findall(r"<option value='([^']*)'>", html)
     ]
     self.assertIn(f"geo:{geo}", options)
+    # Every button matches a rendered tab panel, and the omitted-tabs footnote
+    # escapes markup characters in the treatment name.
+    button_ids, _, div_ids = self._tab_buttons_and_divs(html)
+    self.assertEqual(button_ids, div_ids)
+    self.assertIn(
+        f"roi_output_005_roi_by_item ({treatment})",
+        self._footnote_text(html),
+    )
     # The tab of the treatment: the button opens the element with the id the
     # tab carries, and the selector hands the treatment name to its handler.
     tab_id = f"tab_{treatment}_roi_output_007"
@@ -2484,11 +2606,7 @@ class GenerateHtmlReportTest(unittest.TestCase):
         r'onclick="openTab\(event, ([^"]*roi_output_007[^"]*)\)"', html
     ).group(1)
     self.assertEqual(json.loads(html_lib.unescape(opened)), tab_id)
-    tab_ids = [
-        html_lib.unescape(value)
-        for value in re.findall(r'<div id="([^"]*)" class="tab-content"', html)
-    ]
-    self.assertIn(tab_id, tab_ids)
+    self.assertIn(tab_id, div_ids)
     handed = re.search(
         r'onchange="updateImgOpt007\(([^"]*)\)"', html
     ).group(1)
@@ -2606,6 +2724,359 @@ class GenerateHtmlReportTest(unittest.TestCase):
             "before": [{"spend": 10.0, "kpi": 30.0, "roi": 3.0}],
             "after": [{"spend": 8.0, "kpi": 28.0, "roi": 3.5}],
         },
+    )
+
+  def test_every_tab_button_matches_a_tab_panel_and_opentab_guards_null(self):
+    """Button IDs equal panel IDs across all configurations; openTab guards null."""
+    base_nonspend = {
+        "treatment_cols": ["discount"],
+        "outcome_col": "Revenue_Sales",
+        "treatment_types": {"discount": "percentage"},
+        "treatment_spend_cols": {"discount": "discount_amount"},
+        "sales_col": "Revenue_Sales",
+        "x_cols_list": [["Seasonality"]],
+        "date_col": "Date",
+        "geo_col": "Geo",
+        "geos": ["Delhi_NCR", "East"],
+        "item_col": None,
+        "items": [],
+        "run_sensitivity": True,
+        "optimization": True,
+    }
+    cases = [
+        ("in_skincare", base_nonspend),
+        ("no_geo", {**base_nonspend, "geo_col": None, "geos": []}),
+        (
+            "geo_col_empty_geos",
+            {**base_nonspend, "geo_col": "Geo", "geos": []},
+        ),
+        ("no_opt", {**base_nonspend, "optimization": False}),
+        (
+            "multi_treatment",
+            {
+                **base_nonspend,
+                "treatment_cols": ["discount", "discount_l1"],
+                "treatment_types": {
+                    "discount": "percentage",
+                    "discount_l1": "percentage",
+                },
+                "treatment_spend_cols": {
+                    "discount": "discount_amount",
+                    "discount_l1": "discount_amount",
+                },
+            },
+        ),
+        ("no_sales_col", {**base_nonspend, "sales_col": None}),
+        ("no_spend_col", {**base_nonspend, "treatment_spend_cols": {}}),
+        ("no_date", {**base_nonspend, "date_col": None}),
+        ("no_sensitivity", {**base_nonspend, "run_sensitivity": False}),
+        (
+            "full_spend_saturation",
+            {
+                "treatment_cols": ["tv_spend"],
+                "outcome_col": "sales",
+                "treatment_types": {"tv_spend": "spend"},
+                "x_cols_list": [["price"]],
+                "date_col": "date",
+                "geo_col": "region",
+                "geos": ["East"],
+                "item_col": "product",
+                "items": ["tea"],
+                "run_sensitivity": True,
+                "optimization": True,
+                "saturation_family": "tanh",
+                "saturation_phase0": {
+                    "tv_spend": {
+                        "decision": "saturation",
+                        "selected_family": "tanh",
+                    }
+                },
+            },
+        ),
+    ]
+    for name, metadata in cases:
+      with self.subTest(case=name):
+        html = self._html_of_run(metadata)
+        button_ids, _, div_ids = self._tab_buttons_and_divs(html)
+        self.assertEqual(button_ids, div_ids)
+        self.assertGreaterEqual(len(button_ids), 3)
+        # openTab() must guard against null before hiding active panels.
+        open_tab = html[html.index("function openTab(") :]
+        self.assertLess(
+            open_tab.index("if (!opened) return;"),
+            open_tab.index('tabcontent[i].style.display = "none";'),
+        )
+
+  def test_in_skincare_omits_item_tabs_and_shows_inline_footnote_above_tabs(
+      self,
+  ):
+    """IN_skincare (item_col=None) hides item tabs and explains gaps in P1/S1."""
+    html = self._html_of_run({
+        "treatment_cols": ["discount"],
+        "outcome_col": "Revenue_Sales",
+        "treatment_types": {"discount": "percentage"},
+        "treatment_spend_cols": {"discount": "discount_amount"},
+        "sales_col": "Revenue_Sales",
+        "x_cols_list": [["Seasonality"]],
+        "date_col": "Date",
+        "geo_col": "Geo",
+        "geos": ["Delhi_NCR", "East"],
+        "item_col": None,
+        "items": [],
+        "run_sensitivity": True,
+        "optimization": True,
+    })
+    _, labels, _ = self._tab_buttons_and_divs(html)
+    self.assertEqual(
+        labels,
+        [
+            "001_total",
+            "002_geo",
+            "004_cate",
+            "005_prior",
+            "006_sensitivity",
+            "roi_output_001_time_series_charts (discount)",
+            "roi_output_002_result_in_sale_periods (discount)",
+            "roi_output_003_roi_by_month (discount)",
+            "roi_output_004_roi_by_geo (discount)",
+            "roi_output_006_updated_prior (discount)",
+            "roi_output_007_optimization (discount)",
+        ],
+    )
+    # P1 placement: footnote sits directly between header-bg and tab-buttons.
+    self.assertLess(
+        html.index('<div class="header-bg">'),
+        html.index('<div class="tab-footnote">'),
+    )
+    self.assertLess(
+        html.index('<div class="tab-footnote">'),
+        html.index('<div class="tab-buttons'),
+    )
+    # S1 single-line format groups tabs sharing one reason and includes 000.
+    self.assertEqual(
+        self._footnote_text(html),
+        "Note — Omitted tabs: 000_saturation (no saturation_config is set);"
+        " 003_item, roi_output_005_roi_by_item (discount) (item_col is not"
+        " set); 007_optimization (no spend treatment; optimization is in"
+        " roi_output_007_optimization).",
+    )
+
+  def test_no_footnote_when_every_tab_is_present(self):
+    """A full saturation spend run with all dimensions renders no footnote."""
+    html = self._html_of_run({
+        "treatment_cols": ["tv_spend"],
+        "outcome_col": "sales",
+        "treatment_types": {"tv_spend": "spend"},
+        "x_cols_list": [["price"]],
+        "date_col": "date",
+        "geo_col": "region",
+        "geos": ["East"],
+        "item_col": "product",
+        "items": ["tea"],
+        "run_sensitivity": True,
+        "optimization": True,
+        "saturation_family": "tanh",
+        "saturation_phase0": {
+            "tv_spend": {
+                "decision": "saturation",
+                "selected_family": "tanh",
+            }
+        },
+    })
+    _, labels, _ = self._tab_buttons_and_divs(html)
+    self.assertEqual(
+        labels,
+        [
+            "000_saturation",
+            "001_total",
+            "002_geo",
+            "003_item",
+            "004_cate",
+            "005_prior",
+            "006_sensitivity",
+            "007_optimization",
+        ],
+    )
+    self.assertIsNone(self._footnote_text(html))
+
+  def test_sensitivity_tab_follows_run_sensitivity_and_legacy_fallback(self):
+    """006_sensitivity respects run_sensitivity and falls back to PNGs."""
+    base = {
+        "treatment_cols": ["tv_spend"],
+        "outcome_col": "sales",
+        "treatment_types": {"tv_spend": "spend"},
+        "x_cols_list": [["price"]],
+        "date_col": "date",
+    }
+    html_off = self._html_of_run({**base, "run_sensitivity": False})
+    _, labels_off, _ = self._tab_buttons_and_divs(html_off)
+    self.assertNotIn("006_sensitivity", labels_off)
+    self.assertIn(
+        "006_sensitivity (run_sensitivity is False)",
+        self._footnote_text(html_off),
+    )
+
+    # Older metadata without run_sensitivity: hidden when no PNG exists,
+    # shown when a sensitivity contour PNG is on disk.
+    html_legacy_empty = self._html_of_run(base)
+    _, labels_legacy_empty, _ = self._tab_buttons_and_divs(html_legacy_empty)
+    self.assertNotIn("006_sensitivity", labels_legacy_empty)
+
+    with tempfile.TemporaryDirectory() as tmp:
+      self._write_run(tmp, base)
+      sens_dir = os.path.join(
+          tmp, "step4_consolidated_results", "graph", "006_sensitivity"
+      )
+      os.makedirs(sens_dir, exist_ok=True)
+      with open(
+          os.path.join(sens_dir, "tv_spend_total_sensitivity_contour.png"),
+          "wb",
+      ) as fh:
+        fh.write(b"\x89PNG\r\n\x1a\n")
+      report_path = html_extraction.generate_html_report(tmp)
+      with open(report_path, encoding="utf-8") as fh:
+        html_legacy_png = fh.read()
+    _, labels_legacy_png, _ = self._tab_buttons_and_divs(html_legacy_png)
+    self.assertIn("006_sensitivity", labels_legacy_png)
+
+  def test_optimization_and_roi_tabs_follow_eligibility_rules(self):
+    """Optimization and non-spend ROI tabs match PNG generation conditions."""
+    base = {
+        "treatment_cols": ["discount"],
+        "outcome_col": "sales",
+        "treatment_types": {"discount": "percentage"},
+        "treatment_spend_cols": {"discount": "discount_cost"},
+        "sales_col": "sales",
+        "x_cols_list": [["price"]],
+        "date_col": "date",
+        "geo_col": "region",
+        "geos": ["East"],
+        "item_col": "product",
+        "items": ["tea"],
+        "run_sensitivity": True,
+    }
+    html_no_opt = self._html_of_run({**base, "optimization": False})
+    _, labels_no_opt, _ = self._tab_buttons_and_divs(html_no_opt)
+    self.assertNotIn("roi_output_007_optimization (discount)", labels_no_opt)
+    self.assertIn(
+        "roi_output_007_optimization (discount) (optimize is False)",
+        self._footnote_text(html_no_opt),
+    )
+
+    html_no_sales = self._html_of_run({**base, "sales_col": None})
+    _, labels_no_sales, _ = self._tab_buttons_and_divs(html_no_sales)
+    self.assertFalse(
+        any(label.startswith("roi_output_") for label in labels_no_sales)
+    )
+    self.assertIn(
+        "roi_output_001..007 (discount) (sales_col is not set)",
+        self._footnote_text(html_no_sales),
+    )
+
+    html_no_spend = self._html_of_run({**base, "treatment_spend_cols": {}})
+    _, labels_no_spend, _ = self._tab_buttons_and_divs(html_no_spend)
+    self.assertFalse(
+        any(label.startswith("roi_output_") for label in labels_no_spend)
+    )
+    self.assertIn(
+        "roi_output_001..007 (discount) (treatment_spend_cols is not set)",
+        self._footnote_text(html_no_spend),
+    )
+
+    html_no_spend_or_sales = self._html_of_run({
+        **base,
+        "treatment_spend_cols": {},
+        "sales_col": None,
+    })
+    _, labels_neither, _ = self._tab_buttons_and_divs(html_no_spend_or_sales)
+    self.assertFalse(
+        any(label.startswith("roi_output_") for label in labels_neither)
+    )
+    self.assertIn(
+        "roi_output_001..007 (discount) (treatment_spend_cols and sales_col"
+        " are not set)",
+        self._footnote_text(html_no_spend_or_sales),
+    )
+
+    html_no_geo = self._html_of_run({**base, "geo_col": None, "geos": []})
+    _, labels_no_geo, _ = self._tab_buttons_and_divs(html_no_geo)
+    self.assertNotIn("002_geo", labels_no_geo)
+    self.assertNotIn("roi_output_004_roi_by_geo (discount)", labels_no_geo)
+    self.assertIn(
+        "002_geo, roi_output_004_roi_by_geo (discount) (geo_col is not set)",
+        self._footnote_text(html_no_geo),
+    )
+
+    html_empty_geos = self._html_of_run({**base, "geos": []})
+    _, labels_empty_geos, _ = self._tab_buttons_and_divs(html_empty_geos)
+    self.assertNotIn("002_geo", labels_empty_geos)
+    self.assertNotIn(
+        "roi_output_004_roi_by_geo (discount)", labels_empty_geos
+    )
+    self.assertIn(
+        "002_geo, roi_output_004_roi_by_geo (discount) (no geo values in data)",
+        self._footnote_text(html_empty_geos),
+    )
+
+  def test_prior_deduplicates_lags_total_without_date_and_onload_id(self):
+    """Prior tab uses base channels; date_col=None hides chart controls."""
+    html_lags = self._html_of_run({
+        "treatment_cols": ["Spend_Flyer", "Spend_Flyer_l1", "Spend_Flyer_l2"],
+        "outcome_col": "Sales",
+        "treatment_types": {
+            "Spend_Flyer": "spend",
+            "Spend_Flyer_l1": "spend",
+            "Spend_Flyer_l2": "spend",
+        },
+        "x_cols_list": [["price"]] * 3,
+        "date_col": "Week",
+        "optimization": True,
+    })
+    prior_start = html_lags.index('id="tab_005_prior"')
+    prior_end = html_lags.index("</div>", prior_start)
+    self.assertEqual(html_lags[prior_start:prior_end].count("<img "), 1)
+    self.assertIn("sel_007_dim", html_lags)
+    self.assertNotIn("sel_007_geo", html_lags)
+    self.assertIn(
+        "007_optimization (multiple treatments are not supported for"
+        " optimization)",
+        self._footnote_text(html_lags),
+    )
+
+    html_no_date = self._html_of_run({
+        "treatment_cols": ["discount"],
+        "outcome_col": "sales",
+        "treatment_types": {"discount": "percentage"},
+        "treatment_spend_cols": {"discount": "discount_cost"},
+        "sales_col": "sales",
+        "x_cols_list": [["price"]],
+        "date_col": None,
+        "geo_col": "region",
+        "geos": ["East"],
+        "item_col": "product",
+        "items": ["tea"],
+        "run_sensitivity": False,
+        "optimization": False,
+    })
+    _, labels_no_date, _ = self._tab_buttons_and_divs(html_no_date)
+    self.assertEqual(
+        labels_no_date,
+        [
+            "001_total",
+            "004_cate",
+            "005_prior",
+            "roi_output_006_updated_prior (discount)",
+        ],
+    )
+    self.assertNotIn('id="sel_001"', html_no_date)
+    self.assertIn('id="metrics_001"', html_no_date)
+    self.assertIn(
+        "002_geo, 003_item, roi_output_001_time_series_charts (discount),"
+        " roi_output_002_result_in_sale_periods (discount),"
+        " roi_output_003_roi_by_month (discount),"
+        " roi_output_004_roi_by_geo (discount),"
+        " roi_output_005_roi_by_item (discount) (date_col is not set)",
+        self._footnote_text(html_no_date),
     )
 
 

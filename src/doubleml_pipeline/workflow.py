@@ -5233,10 +5233,6 @@ class CausalWorkflowOrchestrator:
 
     for dir_path in [
         phase4_dir,
-        total_graph_dir,
-        geo_graph_dir,
-        item_graph_dir,
-        sens_graph_dir,
         cate_graph_dir,
         prior_graph_dir,
     ]:
@@ -5782,6 +5778,7 @@ class CausalWorkflowOrchestrator:
 
     if self.date_col and self.date_col in df_1a_consolidated.columns:
       print("  ├─ Generating timeseries charts with CIs...", flush=True)
+      os.makedirs(total_graph_dir, exist_ok=True)
       plots.plot_incremental_kpi_line(
           df_1a_consolidated,
           self.date_col,
@@ -5823,9 +5820,11 @@ class CausalWorkflowOrchestrator:
           (self.item_col, item_graph_dir),
       ]:
         if e_col and e_col in df_1a_consolidated.columns:
-          for i, e_val in enumerate(
-              df_1a_consolidated[e_col].dropna().unique(), 1
-          ):
+          entities = df_1a_consolidated[e_col].dropna().unique()
+          if len(entities) == 0:
+            continue
+          os.makedirs(e_dir, exist_ok=True)
+          for i, e_val in enumerate(entities, 1):
             e_df = df_1a_consolidated[df_1a_consolidated[e_col] == e_val]
             plots.plot_incremental_kpi_line(
                 e_df,
@@ -6008,6 +6007,7 @@ class CausalWorkflowOrchestrator:
 
     if self.run_sensitivity:
       print("  ├─ Running Sensitivity Analysis Contours...", flush=True)
+      os.makedirs(sens_graph_dir, exist_ok=True)
       sensitivity_records = []
       # The sensitivity / GATE objects belong to the FITTED model, whose rows
       # are `df_fit` (D_inf under a Phase 0 split); `df_est` is the full raw
@@ -6266,6 +6266,7 @@ class CausalWorkflowOrchestrator:
         "treatment_types": self.treatment_types,
         "treatment_spend_cols": getattr(self, "treatment_spend_cols", {}),
         "treatment_spend_totals": treatment_spend_totals,
+        "sales_col": self.sales_col,
         # One record per `price` treatment (by its gap column): the benchmark
         # specification and how it was resolved, the benchmark column, the
         # numbers of rows with a zero / negative gap and the price investment
@@ -6302,6 +6303,7 @@ class CausalWorkflowOrchestrator:
         "opt_threshold_roi_formula": self.opt_threshold_roi_formula,
         "opt_gross_margin": self.opt_gross_margin,
         "optimization": self.optimize,
+        "run_sensitivity": self.run_sensitivity,
         "sensitivity_scope": getattr(self, "sensitivity_scope", ["total"]),
         # Consumed by the HTML report. Always emitted; the
         # saturation entries are null/empty on the family=None path.

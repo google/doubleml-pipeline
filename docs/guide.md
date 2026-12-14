@@ -712,12 +712,16 @@ Everything goes under `output_dir`
 | :--- | :--- |
 | `000_saturation` *(saturation runs)* | the fitted curve, the 1-SE decision and the Phase 0 diagnostics |
 | `001_total` | incremental KPI over time with its 95% band, the ROI bars, the totals table — start here |
-| `002_geo`, `003_item` | the same per region / product; the comparison chart ranks the entities by ROI |
+| `002_geo`, `003_item` *(with `geo_col` / `item_col` and `date_col`)* | the same per region / product; the comparison chart ranks the entities by ROI |
 | `004_cate` | the fitted CATE equation, the scatter matrix and the response curve per treatment (plus the total with several treatments) |
 | `005_prior` | ROI and contribution priors (Normal / LogNormal / Beta) fitted for MMM use |
-| `006_sensitivity` | the Cinelli–Hazlett contour per scope and the robustness value (Chapter 8) |
-| `007_optimization` *(with `optimize=True`)* | spend, incremental KPI and ROI before/after, and the yearly matrix (Chapter 9) |
-| `roi_output_* (<treatment>)` *(non-`spend` treatments)* | amount-based ROI by month, by geo, by item and the updated priors |
+| `006_sensitivity` *(with `run_sensitivity=True`)* | the Cinelli–Hazlett contour per scope and the robustness value (Chapter 8) |
+| `007_optimization` *(single `spend` treatment with `optimize=True`)* | spend, incremental KPI and ROI before/after, and the yearly matrix (Chapter 9) |
+| `roi_output_* (<treatment>)` *(non-`spend` treatments with spend & sales columns)* | amount-based ROI by month, by geo (`geo_col`), by item (`item_col`), updated priors, and optimization (single treatment, `optimize=True`) |
+
+Tabs whose inputs or options are unset (including `000_saturation`) are omitted
+from the tab bar and listed with their reason in a single-line note directly
+above the tab bar.
 
 ### Three numbers first
 
