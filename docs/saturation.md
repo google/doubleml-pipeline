@@ -11,10 +11,13 @@ passing a `saturation_config` with a `saturation` block to
 used below.
 
 > [!TIP]
-> If your treatment is a share such as a discount rate rather than a spend
-> amount, Phases 0–3 still use the saturation curve, but the saturation-aware
-> optimizer of Phase 4 (which budgets the treatment column directly) is only
-> available for `treatment_types = "spend"`.
+> Saturation DML and the saturation-aware optimizer of Phase 4 work for all
+> four `treatment_types` (`"spend"`, `"impressions"`, `"price"`, and
+> `"percentage"`). For non-spend treatments, Phase 4 maps each row's treatment
+> to its monetary cost (selected from `treatment_spend_cols` and `sales_col`)
+> and defaults to `budget_mode = "roi_target"` and
+> `threshold_roi_type = "marginal"` for `"price"` and `"percentage"`; see
+> [Optimizing a non-spend treatment](advanced.md#optimizing-a-non-spend-treatment).
 
 By default the pipeline is unchanged: omit the `saturation_config` argument
 and Phases 1–4 behave exactly as before. Setting
@@ -503,10 +506,10 @@ budget was reallocated into it; `marginal_roi_at_optimum` is that of the KKT
 problems that allocate the units of that row; `threshold_roi_type`,
 `budget_mode` and the scope describe the whole problem). The
 same values appear in the HTML descriptive block of the `007_optimization`
-tab. When `treatment_type="spend"` it also writes, per geo, per item and for
-the total, the two-line chart `<prefix>_original_vs_optimal_treatment.png`
-(purple original vs green optimal treatment); the incremental effect is covered
-by the before / after chart below.
+tab. For every treatment type it also writes, per geo, per item and for the
+total, the two-line chart `<prefix>_original_vs_optimal_treatment.png` (purple
+original vs green optimal treatment, in the treatment's own unit); the
+incremental effect is covered by the before / after chart below.
 
 Both optimizers write, per geo, per item and for the total, the outcome chart
 `<prefix>_<outcome>.png`: the red observed outcome (`Original KPI`) against the
