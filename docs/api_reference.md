@@ -1058,6 +1058,17 @@ for any other name. A column is a lag exactly when the returned order is 1 or
 more, and the `l` is lowercase (`Spend_TV_L1` is not a lag). The orchestrator,
 the price treatments and the charts recognize a lag with this function only.
 
+### Function: `primary_treatments`
+
+#### `primary_treatments(columns) -> list[str]`
+
+Returns one representative treatment per base channel (smallest lag order via
+`split_lag`). When a base treatment appears alongside its lags (`imp`, `imp_l1`,
+`imp_l2`), only the base treatment (lag `0`) is kept so spend totals and
+non-spend ROI chart folders are not duplicated per lag. When a channel appears
+only as lagged columns (`discount_l1` alone or `discount_l1`, `discount_l2`),
+the lowest-order lag is kept so its spend is still counted once.
+
 ### Function: `create_amount_from_pct`
 
 #### `create_amount_from_pct(df, sales_col, d_col, output_col) -> pd.DataFrame`
@@ -2363,9 +2374,11 @@ set), `002_geo` (when `date_col`, `geo_col` and `geos` are non-empty),
 suffixes), `006_sensitivity` (when `metadata["run_sensitivity"]` is `True`,
 falling back to the presence of `graph/006_sensitivity/` PNGs for older
 metadata), `007_optimization` (when some treatment type is `spend`,
-`optimize=True`, and there is a single treatment), and per non-`spend`
-treatment with both `treatment_spend_cols` and `sales_col` (for older metadata
-without `sales_col`, `treatment_spend_cols` only):
+`optimize=True`, and there is a single treatment), and per base (non-lag)
+non-`spend` treatment (or lowest-order lag when the base treatment is absent)
+with both `treatment_spend_cols` and `sales_col` (for older metadata
+without `sales_col`, `treatment_spend_cols` only; secondary lag treatments are
+omitted from `roi_output_*` and listed in the omitted-tabs footnote):
 `roi_output_001_time_series_charts (<t>)` … `roi_output_003_roi_by_month (<t>)`
 (when `date_col` is set), `roi_output_004_roi_by_geo (<t>)` (when `date_col`,
 `geo_col` and `geos` are non-empty), `roi_output_005_roi_by_item (<t>)` (when

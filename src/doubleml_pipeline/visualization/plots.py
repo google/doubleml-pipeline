@@ -1758,11 +1758,7 @@ def plot_cate_scatter_matrix(
 
   if draws_total:
     total_input = (
-        df_1a_consolidated[[
-            c
-            for c in d_cols
-            if not features.split_lag(c)[1]
-        ]]
+        df_1a_consolidated[features.primary_treatments(d_cols)]
         .sum(axis=1)
         .values
     )
@@ -2061,11 +2057,7 @@ def plot_cate_response_curves(
 
   if draws_total:
     total_input = (
-        df_1a_consolidated[[
-            c
-            for c in d_cols
-            if not features.split_lag(c)[1]
-        ]]
+        df_1a_consolidated[features.primary_treatments(d_cols)]
         .sum(axis=1)
         .values.astype(float)
     )

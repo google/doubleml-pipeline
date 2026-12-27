@@ -61,7 +61,7 @@ sensitivity analysis. All CSV outputs are organized under the configured
     ├── consolidated_3b_summary.csv             # Winning model summaries across treatments + Total row
     ├── consolidated_3b_summary_geo.csv         # Geo-level consolidated breakdown (if geo_col is set)
     ├── consolidated_3b_summary_item.csv        # Item-level consolidated breakdown (if item_col is set)
-    ├── roi_output/<treatment_name>/            # (Generated for non-spend treatments with spend mapping)
+    ├── roi_output/<treatment_name>/            # (Generated once per base channel for non-spend treatments with spend mapping; secondary lags skip roi_output/)
     │   ├── 006_updated_prior/
     │   │   └── prior_parameters.csv            # Parametric prior distributions (Normal, LogNormal, Beta)
     │   └── 007_optimization/

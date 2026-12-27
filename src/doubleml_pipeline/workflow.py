@@ -4165,9 +4165,10 @@ class CausalWorkflowOrchestrator:
 
     kpi_cols = [f"estimated_incremental_KPI_{c}" for c in group_cols]
     total_inc_kpi = ts_df[kpi_cols].sum(axis=1)
+    primary_col = features.primary_treatments(group_cols)[0]
     input_col = (
-        ts_df[treatment_base_name]
-        if treatment_base_name in ts_df.columns
+        ts_df[primary_col]
+        if primary_col in ts_df.columns
         else pd.Series(np.zeros(len(ts_df)), index=ts_df.index)
     )
 
@@ -4209,6 +4210,7 @@ class CausalWorkflowOrchestrator:
     """Consolidates metric outputs per dimension group (geo, item)."""
     if not dim_col or dim_col not in df_1a_consolidated.columns:
       return None
+    primary_treatments = set(features.primary_treatments(self.d_cols))
     rows = []
     for dim_val in df_1a_consolidated[dim_col].dropna().unique():
       dim_df = df_1a_consolidated[df_1a_consolidated[dim_col] == dim_val]
@@ -4295,7 +4297,7 @@ class CausalWorkflowOrchestrator:
           })
 
         rows.append(row)
-        if not features.split_lag(d_col)[1]:
+        if d_col in primary_treatments:
           sum_input_total += t_input
         sum_kpi_total += t_kpi
 
@@ -4462,7 +4464,7 @@ class CausalWorkflowOrchestrator:
         })
 
       rows.append(row)
-      if not features.split_lag(d_col)[1]:
+      if d_col in primary_treatments:
         sum_input_total_all += t_input
       sum_kpi_total_all += t_kpi
 
@@ -5247,10 +5249,9 @@ class CausalWorkflowOrchestrator:
           index=False,
       )
     df_3b_concat = pd.concat(all_best_models_3b, ignore_index=True)
-    is_lag = df_3b_concat["Channel"].map(
-        lambda channel: bool(features.split_lag(str(channel))[1])
-    )
-    sum_input = df_3b_concat.loc[~is_lag, "total_input"].sum()
+    primary_treatments = set(features.primary_treatments(self.d_cols))
+    is_primary = df_3b_concat["Channel"].astype(str).isin(primary_treatments)
+    sum_input = df_3b_concat.loc[is_primary, "total_input"].sum()
     sum_kpi = df_3b_concat["total_estimated_incremental_KPI"].sum()
 
     total_row_dict = {
@@ -5340,7 +5341,7 @@ class CausalWorkflowOrchestrator:
       total_est_sales += b_data["df_1a"][c_kpi].values
       total_lower_ci += b_data["df_1a"][c_low].values
       total_upper_ci += b_data["df_1a"][c_upp].values
-      if not features.split_lag(d_col)[1]:
+      if d_col in primary_treatments:
         total_input_series += b_data["df_1a"][d_col].values
       if self.ground_truth_existence:
         total_gt_sales += (
@@ -5419,15 +5420,18 @@ class CausalWorkflowOrchestrator:
 
     for d_col in self.d_cols:
       ttype = self.treatment_types.get(d_col, "spend")
+      is_secondary_lag = d_col not in primary_treatments
 
       if ttype in io.NON_SPEND_TREATMENT_TYPES:
         financial_spend_col = self.treatment_spend_cols.get(d_col)
         if not financial_spend_col or not self.sales_col:
-          warnings.warn(
-              f"Skipping ROI output and optimization for treatment '{d_col}'. "
-              f"To conduct these processes when treatment_type is '{ttype}', "
-              "please provide both 'treatment_spend_cols' and 'sales_col'."
-          )
+          if not is_secondary_lag:
+            warnings.warn(
+                "Skipping ROI output and optimization for treatment"
+                f" '{d_col}'. To conduct these processes when treatment_type"
+                f" is '{ttype}', please provide both 'treatment_spend_cols'"
+                " and 'sales_col'."
+            )
           continue
 
       if ttype in io.TREATMENT_TYPES:
@@ -5449,7 +5453,7 @@ class CausalWorkflowOrchestrator:
 
           roi_dir = os.path.join(phase4_dir, "roi_output", d_col)
           opt_out_dir = graph_dir if ttype == "spend" else roi_dir
-          if ttype != "spend":
+          if ttype != "spend" and not is_secondary_lag:
             print("  ├─ Generating ROI Charts...")
             plots.generate_roi_charts(
                 df_1a_consolidated,
@@ -5462,15 +5466,6 @@ class CausalWorkflowOrchestrator:
                 peak_months=self.peak_months,
                 item_col=getattr(self, "item_col", None),
             )
-
-          # The ROI threshold of this treatment (given directly or derived
-          # from the gross margin) and the cost function that turns the
-          # treatment into money for the saturation-aware optimizer (for
-          # `spend` the treatment is the money).
-          threshold_roi, gross_margin, threshold_record = (
-              self._threshold_roi_for(d_col, df_1a_consolidated)
-          )
-          cost_info = self._cost_function_for(d_col, df_1a_consolidated)
 
           # Phase 0 returned selected_family=None (the data
           # did not support saturation) -> automatic fallback to the existing
@@ -5519,7 +5514,16 @@ class CausalWorkflowOrchestrator:
           # see a defined value, and so no value leaks in from a previous
           # d_col iteration.
           opt_periods: Optional[tuple[Any, Any]] = None
+          threshold_roi = gross_margin = threshold_record = cost_info = None
           if run_simple_opt or run_saturation_opt:
+            # The ROI threshold of this treatment (given directly or derived
+            # from the gross margin) and the cost function that turns the
+            # treatment into money for the saturation-aware optimizer (for
+            # `spend` the treatment is the money).
+            threshold_roi, gross_margin, threshold_record = (
+                self._threshold_roi_for(d_col, df_1a_consolidated)
+            )
+            cost_info = self._cost_function_for(d_col, df_1a_consolidated)
             if self.date_col and self.date_col in df_1a_consolidated.columns:
               min_d = df_1a_consolidated[self.date_col].min()
               max_d = df_1a_consolidated[self.date_col].max()
@@ -5657,7 +5661,7 @@ class CausalWorkflowOrchestrator:
             )
 
           # Updated Prior for roi spend
-          if ttype == "spend":
+          if ttype == "spend" or is_secondary_lag:
             continue
 
           if self.date_col and self.date_col in df_1a_consolidated.columns:
@@ -5924,9 +5928,10 @@ class CausalWorkflowOrchestrator:
       kpi_cols = [f"estimated_incremental_KPI_{c}" for c in group_cols]
       total_inc_kpi = ts_df[kpi_cols].sum(axis=1)
 
+      primary_col = features.primary_treatments(group_cols)[0]
       input_col = (
-          ts_df[base_name]
-          if base_name in ts_df.columns
+          ts_df[primary_col]
+          if primary_col in ts_df.columns
           else pd.Series(np.zeros(len(ts_df)), index=ts_df.index)
       )
 

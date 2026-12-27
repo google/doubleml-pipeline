@@ -19,8 +19,8 @@ configured `treatment_types` (default is `"spend"`), along with
 | `treatment_types` | `treatment_spend_cols` & `sales_col` | ROI Charts | Pipeline Behavior & Reason |
 | :--- | :--- | :--- | :--- |
 | `"spend"` *(default)* | Not required | **Not Generated** | Not generated specifically because they are redundant with the output generated in Phase 4. |
-| `"percentage"`, `"impressions"`, or `"price"` | **Provided** | **Generated** | Explicitly generates the ROI charts (`003_roi_by_month`, `004_roi_by_geo`, `005_roi_by_item`). |
-| `"percentage"`, `"impressions"`, or `"price"` | **Missing** | **Skipped (Warning)** | Pipeline logs a warning and skips ROI charts because monetary spend mapping is missing. |
+| `"percentage"`, `"impressions"`, or `"price"` | **Provided** | **Generated** | Generates `roi_output/<treatment>/` (ROI charts and `006_updated_prior`) once per base channel (base treatment, or lowest-order lag when the base is absent). Secondary lags skip `roi_output/` while keeping row-level `roi_amount_based_<treatment>` CSV columns, and are listed in the HTML report's omitted-tabs note. |
+| `"percentage"`, `"impressions"`, or `"price"` | **Missing** | **Skipped (Warning)** | Pipeline logs a warning once per base channel (skipping duplicate warnings for secondary lags) and skips `roi_output/` because monetary spend mapping is missing. |
 
 > [!NOTE]
 > A `"price"` treatment is estimated as the **gap** between a benchmark price

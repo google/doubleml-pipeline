@@ -3079,6 +3079,497 @@ class GenerateHtmlReportTest(unittest.TestCase):
         self._footnote_text(html_no_date),
     )
 
+  def _render_non_spend_report(
+      self, metadata, df_1a, summary_df, geo_df=None, item_df=None
+  ):
+    """Writes a custom non-spend run fixture and returns (html, summaryMetrics)."""
+    with tempfile.TemporaryDirectory() as tmp:
+      with open(os.path.join(tmp, "metadata.json"), "w", encoding="utf-8") as f:
+        json.dump(metadata, f)
+      step4 = os.path.join(tmp, "step4_consolidated_results")
+      os.makedirs(step4, exist_ok=True)
+      df_1a.to_csv(
+          os.path.join(step4, "consolidated_1a_full_df.csv"), index=False
+      )
+      summary_df.to_csv(
+          os.path.join(step4, "consolidated_3b_summary.csv"), index=False
+      )
+      if geo_df is not None:
+        geo_df.to_csv(
+            os.path.join(step4, "consolidated_3b_summary_geo.csv"), index=False
+        )
+      if item_df is not None:
+        item_df.to_csv(
+            os.path.join(step4, "consolidated_3b_summary_item.csv"),
+            index=False,
+        )
+      report_path = html_extraction.generate_html_report(tmp)
+      with open(report_path, encoding="utf-8") as f:
+        html = f.read()
+    embedded = re.search(r"const summaryMetrics = (.*);\n", html).group(1)
+    return html, json.loads(embedded)
+
+  def test_non_spend_lag_totals_count_base_spend_once_across_total_geo_and_item(
+      self,
+  ):
+    """Non-spend lag totals count spend once per base channel, not per lag."""
+    treatments = ["imp", "imp_l1", "imp_l2", "imp_l3", "imp_l4"]
+    spend_cols = {
+        "imp": "spend",
+        "imp_l1": "spend_l1",
+        "imp_l2": "spend_l2",
+        "imp_l3": "spend_l3",
+        "imp_l4": "spend_l4",
+    }
+    df_1a = pd.DataFrame({
+        "date": ["2024-01-07", "2024-01-14", "2024-01-07", "2024-01-14"],
+        "geo": ["East", "East", "West", "West"],
+        "item": ["Tea", "Coffee", "Tea", "Coffee"],
+        "sales": [1000.0, 1200.0, 800.0, 900.0],
+        "spend": [100.0, 200.0, 50.0, 150.0],  # East=300, West=200, Total=500
+        "spend_l1": [90.0, 100.0, 40.0, 50.0],
+        "spend_l2": [80.0, 90.0, 30.0, 40.0],
+        "spend_l3": [70.0, 80.0, 20.0, 30.0],
+        "spend_l4": [60.0, 70.0, 10.0, 20.0],
+    })
+    summary_df = pd.DataFrame({
+        "Channel": treatments + ["Total"],
+        "total_input": [1000.0] * 6,
+        "total_estimated_incremental_KPI": [
+            500.0,
+            400.0,
+            300.0,
+            200.0,
+            100.0,
+            1500.0,
+        ],
+        "total_estimated_roi": [0.5, 0.4, 0.3, 0.2, 0.1, 1.5],
+    })
+    geo_df = pd.DataFrame({
+        "geo": ["East", "East", "West", "West"],
+        "Channel": ["imp", "Total", "imp", "Total"],
+        "total_input": [600.0, 600.0, 400.0, 400.0],
+        "total_estimated_incremental_KPI": [300.0, 900.0, 200.0, 600.0],
+        "total_estimated_roi": [0.5, 1.5, 0.5, 1.5],
+    })
+    item_df = pd.DataFrame({
+        "item": ["Tea", "Coffee"],
+        "Channel": ["Total", "Total"],
+        "total_input": [300.0, 700.0],
+        "total_estimated_incremental_KPI": [450.0, 1050.0],
+        "total_estimated_roi": [1.5, 1.5],
+    })
+    for ttype in ("impressions", "percentage", "price"):
+      with self.subTest(treatment_type=ttype):
+        html, metrics = self._render_non_spend_report(
+            metadata={
+                "treatment_cols": treatments,
+                "outcome_col": "sales",
+                "treatment_types": dict.fromkeys(treatments, ttype),
+                "treatment_spend_cols": spend_cols,
+                "treatment_spend_totals": {
+                    t: float(df_1a[col].sum()) for t, col in spend_cols.items()
+                },
+                "sales_col": "sales",
+                "x_cols_list": [["price"]] * len(treatments),
+                "date_col": "date",
+                "geo_col": "geo",
+                "geos": ["East", "West"],
+                "item_col": "item",
+                "items": ["Tea", "Coffee"],
+                "run_sensitivity": False,
+                "optimization": False,
+            },
+            df_1a=df_1a,
+            summary_df=summary_df,
+            geo_df=geo_df,
+            item_df=item_df,
+        )
+        # Overall Total: 1500 / 500 = 3.00 (not 1500 / 1500 = 1.00).
+        self.assertEqual(metrics["total"]["input_spend"], 500)
+        self.assertEqual(metrics["total"]["roi"], 3.0)
+        self.assertEqual(
+            self._header_lines(html)[0],
+            "Input (treatment): 1,000 | Input (treatment spend): 500 |"
+            " Incremental KPI: 1,500 | ROI (incremental KPI / treatment"
+            " spend): 3.00",
+        )
+        # Per-geo and per-item Totals use base spend only (East=300, West=200;
+        # Tea=150, Coffee=350).
+        self.assertEqual(metrics["geo:East"]["input_spend"], 300)
+        self.assertEqual(metrics["geo:East"]["roi"], 3.0)
+        self.assertEqual(metrics["geo:West"]["input_spend"], 200)
+        self.assertEqual(metrics["geo:West"]["roi"], 3.0)
+        self.assertEqual(metrics["item:Tea"]["input_spend"], 150)
+        self.assertEqual(metrics["item:Tea"]["roi"], 3.0)
+        self.assertEqual(metrics["item:Coffee"]["input_spend"], 350)
+        self.assertEqual(metrics["item:Coffee"]["roi"], 3.0)
+        # Individual channel entries retain their own spend.
+        self.assertEqual(metrics["imp_l1"]["input_spend"], 280)
+
+    # Multi-channel with lags sums each base channel once (500 + 250 = 750).
+    multi_df_1a = df_1a.assign(
+        spend_tv=[50.0, 100.0, 25.0, 75.0],
+        spend_tv_l1=[40.0, 50.0, 20.0, 25.0],
+    )
+    multi_treatments = ["imp", "imp_l1", "grp", "grp_l1"]
+    multi_spend_cols = {
+        "imp": "spend",
+        "imp_l1": "spend_l1",
+        "grp": "spend_tv",
+        "grp_l1": "spend_tv_l1",
+    }
+    _, multi_metrics = self._render_non_spend_report(
+        metadata={
+            "treatment_cols": multi_treatments,
+            "outcome_col": "sales",
+            "treatment_types": dict.fromkeys(multi_treatments, "impressions"),
+            "treatment_spend_cols": multi_spend_cols,
+            "treatment_spend_totals": {
+                t: float(multi_df_1a[c].sum())
+                for t, c in multi_spend_cols.items()
+            },
+            "sales_col": "sales",
+            "x_cols_list": [["price"]] * 4,
+            "date_col": "date",
+            "geo_col": "geo",
+            "geos": ["East", "West"],
+            "run_sensitivity": False,
+            "optimization": False,
+        },
+        df_1a=multi_df_1a,
+        summary_df=pd.DataFrame({
+            "Channel": ["Total"],
+            "total_input": [1000.0],
+            "total_estimated_incremental_KPI": [2250.0],
+            "total_estimated_roi": [2.25],
+        }),
+        geo_df=pd.DataFrame({
+            "geo": ["East", "West"],
+            "Channel": ["Total", "Total"],
+            "total_input": [600.0, 400.0],
+            "total_estimated_incremental_KPI": [1350.0, 900.0],
+            "total_estimated_roi": [2.25, 2.25],
+        }),
+    )
+    self.assertEqual(multi_metrics["total"]["input_spend"], 750)
+    self.assertEqual(multi_metrics["total"]["roi"], 3.0)
+    # East: 300 + 150 = 450; West: 200 + 100 = 300.
+    self.assertEqual(multi_metrics["geo:East"]["input_spend"], 450)
+    self.assertEqual(multi_metrics["geo:West"]["input_spend"], 300)
+
+    # Lag-only run without base still counts its lowest-order lag spend once.
+    _, lag_only_metrics = self._render_non_spend_report(
+        metadata={
+            "treatment_cols": ["imp_l1", "imp_l2"],
+            "outcome_col": "sales",
+            "treatment_types": {
+                "imp_l1": "impressions",
+                "imp_l2": "impressions",
+            },
+            "treatment_spend_cols": {
+                "imp_l1": "spend_l1",
+                "imp_l2": "spend_l2",
+            },
+            "treatment_spend_totals": {"imp_l1": 280.0, "imp_l2": 240.0},
+            "sales_col": "sales",
+            "x_cols_list": [["price"], ["price"]],
+            "date_col": "date",
+            "geo_col": "geo",
+            "geos": ["East", "West"],
+            "run_sensitivity": False,
+            "optimization": False,
+        },
+        df_1a=df_1a,
+        summary_df=pd.DataFrame({
+            "Channel": ["Total"],
+            "total_input": [500.0],
+            "total_estimated_incremental_KPI": [560.0],
+            "total_estimated_roi": [1.12],
+        }),
+        geo_df=pd.DataFrame({
+            "geo": ["East"],
+            "Channel": ["Total"],
+            "total_input": [300.0],
+            "total_estimated_incremental_KPI": [380.0],
+            "total_estimated_roi": [1.27],
+        }),
+    )
+    self.assertEqual(lag_only_metrics["total"]["input_spend"], 280)
+    self.assertEqual(lag_only_metrics["total"]["roi"], 2.0)
+    self.assertEqual(lag_only_metrics["geo:East"]["input_spend"], 190)
+    self.assertEqual(lag_only_metrics["geo:East"]["roi"], 2.0)
+
+  def test_non_spend_lag_omits_secondary_lag_roi_tabs_and_keeps_base_and_solo_lag(
+      self,
+  ):
+    """HTML report omits roi_output tabs for secondary lags without broken UI."""
+    html = self._html_of_run({
+        "treatment_cols": ["imp", "imp_l1", "imp_l2"],
+        "outcome_col": "sales",
+        "treatment_types": {
+            "imp": "impressions",
+            "imp_l1": "impressions",
+            "imp_l2": "impressions",
+        },
+        "treatment_spend_cols": {
+            "imp": "spend",
+            "imp_l1": "spend_l1",
+            "imp_l2": "spend_l2",
+        },
+        "sales_col": "sales",
+        "x_cols_list": [["price"]] * 3,
+        "date_col": "date",
+        "geo_col": "geo",
+        "geos": ["East", "West"],
+        "run_sensitivity": False,
+        "optimization": False,
+    })
+    button_ids, labels, div_ids = self._tab_buttons_and_divs(html)
+    self.assertEqual(button_ids, div_ids)
+    self.assertIn("roi_output_001_time_series_charts (imp)", labels)
+    self.assertIn("roi_output_006_updated_prior (imp)", labels)
+    self.assertFalse(
+        any("(imp_l1)" in label or "(imp_l2)" in label for label in labels),
+        labels,
+    )
+    self.assertIn(
+        "roi_output_001..007 (imp_l1), roi_output_001..007 (imp_l2)"
+        " (lagged treatment; ROI outputs are generated once per base channel)",
+        self._footnote_text(html),
+    )
+
+    # Mixed spend + non-spend run with lags omits only secondary non-spend lags.
+    html_mixed = self._html_of_run({
+        "treatment_cols": ["tv_spend", "tv_spend_l1", "imp", "imp_l1"],
+        "outcome_col": "sales",
+        "treatment_types": {
+            "tv_spend": "spend",
+            "tv_spend_l1": "spend",
+            "imp": "impressions",
+            "imp_l1": "impressions",
+        },
+        "treatment_spend_cols": {
+            "tv_spend": "tv_spend",
+            "tv_spend_l1": "tv_spend_l1",
+            "imp": "spend",
+            "imp_l1": "spend_l1",
+        },
+        "sales_col": "sales",
+        "x_cols_list": [["price"]] * 4,
+        "date_col": "date",
+        "geo_col": "geo",
+        "geos": ["East", "West"],
+        "run_sensitivity": False,
+        "optimization": False,
+    })
+    mixed_btn_ids, mixed_labels, mixed_div_ids = self._tab_buttons_and_divs(
+        html_mixed
+    )
+    self.assertEqual(mixed_btn_ids, mixed_div_ids)
+    self.assertIn("const isAllOtherTreatment = false;", html_mixed)
+    self.assertIn("roi_output_001_time_series_charts (imp)", mixed_labels)
+    self.assertFalse(
+        any("(imp_l1)" in label for label in mixed_labels), mixed_labels
+    )
+    self.assertIn(
+        "roi_output_001..007 (imp_l1)"
+        " (lagged treatment; ROI outputs are generated once per base channel)",
+        self._footnote_text(html_mixed),
+    )
+
+    # Lag-only multi-lag run renders lowest-order lag and omits higher lags.
+    html_lag_only = self._html_of_run({
+        "treatment_cols": ["imp_l1", "imp_l2"],
+        "outcome_col": "sales",
+        "treatment_types": {"imp_l1": "impressions", "imp_l2": "impressions"},
+        "treatment_spend_cols": {"imp_l1": "spend_l1", "imp_l2": "spend_l2"},
+        "sales_col": "sales",
+        "x_cols_list": [["price"]] * 2,
+        "date_col": "date",
+        "geo_col": "geo",
+        "geos": ["East"],
+        "run_sensitivity": False,
+        "optimization": False,
+    })
+    lo_btn_ids, lo_labels, lo_div_ids = self._tab_buttons_and_divs(
+        html_lag_only
+    )
+    self.assertEqual(lo_btn_ids, lo_div_ids)
+    self.assertIn("roi_output_001_time_series_charts (imp_l1)", lo_labels)
+    self.assertFalse(any("(imp_l2)" in label for label in lo_labels), lo_labels)
+    self.assertIn(
+        "roi_output_001..007 (imp_l2)"
+        " (lagged treatment; ROI outputs are generated once per base channel)",
+        self._footnote_text(html_lag_only),
+    )
+
+    # A solo lagged treatment without its base retains its ROI tabs.
+    html_solo_lag = self._html_of_run({
+        "treatment_cols": ["discount_l1"],
+        "outcome_col": "sales",
+        "treatment_types": {"discount_l1": "percentage"},
+        "treatment_spend_cols": {"discount_l1": "discount_cost_l1"},
+        "sales_col": "sales",
+        "x_cols_list": [["price"]],
+        "date_col": "date",
+        "geo_col": "geo",
+        "geos": ["East"],
+        "run_sensitivity": False,
+        "optimization": True,
+    })
+    solo_button_ids, solo_labels, solo_div_ids = self._tab_buttons_and_divs(
+        html_solo_lag
+    )
+    self.assertEqual(solo_button_ids, solo_div_ids)
+    self.assertIn(
+        "roi_output_001_time_series_charts (discount_l1)", solo_labels
+    )
+    self.assertIn("roi_output_007_optimization (discount_l1)", solo_labels)
+
+  def test_non_spend_partial_spend_mapping_matches_primary_treatments(self):
+    """HTML Total spend follows primary treatment_cols on partial mappings."""
+    df_1a = pd.DataFrame({
+        "date": ["2024-01-07", "2024-01-14", "2024-01-07", "2024-01-14"],
+        "geo": ["East", "East", "West", "West"],
+        "sales": [1000.0, 1200.0, 800.0, 900.0],
+        "spend": [100.0, 200.0, 50.0, 150.0],
+        "spend_l1": [90.0, 100.0, 40.0, 50.0],
+    })
+    summary_df = pd.DataFrame({
+        "Channel": ["imp", "imp_l1", "Total"],
+        "total_input": [1000.0, 900.0, 1000.0],
+        "total_estimated_incremental_KPI": [600.0, 300.0, 900.0],
+        "total_estimated_roi": [0.6, 0.33, 0.9],
+    })
+    geo_df = pd.DataFrame({
+        "geo": ["East", "West"],
+        "Channel": ["Total", "Total"],
+        "total_input": [600.0, 400.0],
+        "total_estimated_incremental_KPI": [600.0, 300.0],
+        "total_estimated_roi": [1.0, 0.75],
+    })
+
+    # Base-only mapped: Total counts base spend and renders base ROI tabs.
+    html_base, metrics_base = self._render_non_spend_report(
+        metadata={
+            "treatment_cols": ["imp", "imp_l1"],
+            "outcome_col": "sales",
+            "treatment_types": {"imp": "impressions", "imp_l1": "impressions"},
+            "treatment_spend_cols": {"imp": "spend"},
+            "treatment_spend_totals": {"imp": 500.0},
+            "sales_col": "sales",
+            "x_cols_list": [["price"], ["price"]],
+            "date_col": "date",
+            "geo_col": "geo",
+            "geos": ["East", "West"],
+            "run_sensitivity": False,
+            "optimization": False,
+        },
+        df_1a=df_1a,
+        summary_df=summary_df,
+        geo_df=geo_df,
+    )
+    self.assertEqual(metrics_base["total"]["input_spend"], 500)
+    self.assertEqual(metrics_base["total"]["roi"], 1.8)
+    self.assertEqual(metrics_base["geo:East"]["input_spend"], 300)
+    self.assertEqual(metrics_base["geo:East"]["roi"], 2.0)
+    _, base_labels, _ = self._tab_buttons_and_divs(html_base)
+    self.assertIn("roi_output_001_time_series_charts (imp)", base_labels)
+    self.assertFalse(any("(imp_l1)" in lbl for lbl in base_labels), base_labels)
+
+    # Secondary-lag-only mapped: Total does NOT count secondary lag spend so
+    # HTML Total stays consistent with Phase 4 skipping roi_output for both.
+    html_sec, metrics_sec = self._render_non_spend_report(
+        metadata={
+            "treatment_cols": ["imp", "imp_l1"],
+            "outcome_col": "sales",
+            "treatment_types": {"imp": "impressions", "imp_l1": "impressions"},
+            "treatment_spend_cols": {"imp_l1": "spend_l1"},
+            "treatment_spend_totals": {"imp_l1": 280.0},
+            "sales_col": "sales",
+            "x_cols_list": [["price"], ["price"]],
+            "date_col": "date",
+            "geo_col": "geo",
+            "geos": ["East", "West"],
+            "run_sensitivity": False,
+            "optimization": False,
+        },
+        df_1a=df_1a,
+        summary_df=summary_df,
+        geo_df=geo_df,
+    )
+    self.assertEqual(metrics_sec["total"]["input_spend"], 0)
+    self.assertEqual(metrics_sec["total"]["roi"], 0.0)
+    self.assertEqual(metrics_sec["geo:East"]["input_spend"], 0)
+    self.assertEqual(metrics_sec["geo:East"]["roi"], 0.0)
+    self.assertEqual(metrics_sec["imp_l1"]["input_spend"], 280)
+    _, sec_labels, _ = self._tab_buttons_and_divs(html_sec)
+    self.assertFalse(
+        any("roi_output_" in lbl for lbl in sec_labels), sec_labels
+    )
+    footnote_sec = self._footnote_text(html_sec)
+    self.assertIn("roi_output_001..007 (imp)", footnote_sec)
+    self.assertIn("roi_output_001..007 (imp_l1)", footnote_sec)
+
+    # Legacy metadata without treatment_cols still falls back cleanly.
+    _, metrics_legacy = self._render_non_spend_report(
+        metadata={
+            "outcome_col": "sales",
+            "treatment_types": {"imp": "impressions", "imp_l1": "impressions"},
+            "treatment_spend_cols": {"imp": "spend", "imp_l1": "spend_l1"},
+            "treatment_spend_totals": {"imp": 500.0, "imp_l1": 280.0},
+            "sales_col": "sales",
+            "x_cols_list": [["price"], ["price"]],
+            "date_col": "date",
+            "geo_col": "geo",
+            "geos": ["East", "West"],
+            "run_sensitivity": False,
+            "optimization": False,
+        },
+        df_1a=df_1a,
+        summary_df=summary_df,
+        geo_df=geo_df,
+    )
+    self.assertEqual(metrics_legacy["total"]["input_spend"], 500)
+    self.assertEqual(metrics_legacy["geo:East"]["input_spend"], 300)
+
+  def test_cate_total_cell_uses_primary_treatment_for_lag_only_runs(self):
+    """CATE scatter matrix and response curves use primary lag on lag-only."""
+    df = pd.DataFrame({
+        "imp_l1": [10.0, 20.0, 30.0, 40.0],
+        "imp_l2": [5.0, 10.0, 15.0, 20.0],
+        "estimated_incremental_KPI_imp_l1": [20.0, 40.0, 60.0, 80.0],
+        "estimated_incremental_KPI_imp_l2": [5.0, 10.0, 15.0, 20.0],
+        "total_estimated_incremental_KPI": [25.0, 50.0, 75.0, 100.0],
+        "x_cont": [1.0, 2.0, 3.0, 4.0],
+    })
+    d_cols = ["imp_l1", "imp_l2"]
+    with tempfile.TemporaryDirectory() as tmp:
+      scatter_path = os.path.join(tmp, "scatter.png")
+      curves_path = os.path.join(tmp, "curves.png")
+      res = plots.plot_cate_scatter_matrix(
+          df, d_cols, ["x_cont"], [], {}, scatter_path
+      )
+      # Total row is index 2; its x-axis upper limit reflects imp_l1 (max 40),
+      # not an all-zero empty slice.
+      total_xlim, _ = res["axis_limits"][(2, 0)]
+      self.assertGreater(total_xlim[1], 30.0)
+      try:
+        with mock.patch("matplotlib.pyplot.close"):
+          plots.plot_cate_response_curves(df, d_cols, [], curves_path)
+          total_ax = next(
+              ax for ax in plt.gcf().axes if ax.get_title() == "Total"
+          )
+          self.assertTrue(total_ax.get_lines())
+          max_x = max(
+              float(np.max(line.get_xdata())) for line in total_ax.get_lines()
+          )
+          self.assertAlmostEqual(max_x, 40.0, places=5)
+      finally:
+        plt.close("all")
+      self.assertTrue(os.path.exists(curves_path))
+
 
 if __name__ == "__main__":
   unittest.main()

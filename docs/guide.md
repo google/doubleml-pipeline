@@ -161,8 +161,13 @@ Two ways to use the lagged columns:
     (the JP retailer notebook does this for `Spend_Flyer` with lags 1–3). Each
     treatment gets its own confounder list in `x_cols_list`; the *other* lags
     of the same spend are natural confounders of each one. In the Phase 4
-    totals a lagged treatment contributes its incremental KPI but not its
-    spend (so the money is not counted twice).
+    totals and HTML report summary a lagged treatment contributes its
+    incremental KPI without double-counting spend (for `spend` and non-`spend`
+    channels alike). For non-`spend` channels, `roi_output/<treatment>/` charts
+    and HTML tabs are generated once per base channel (for the base treatment,
+    or the lowest-order lag when the base is absent), while row-level
+    `roi_amount_based_<treatment>` columns stay in
+    `consolidated_1a_full_df.csv`.
 *   **As confounders** of a non-lagged treatment — last week's spend still
     moves this week's sales (carry-over) and is usually correlated with this
     week's spend, so leaving it out would credit its effect to this week's
@@ -717,7 +722,7 @@ Everything goes under `output_dir`
 | `005_prior` | ROI and contribution priors (Normal / LogNormal / Beta) fitted for MMM use |
 | `006_sensitivity` *(with `run_sensitivity=True`)* | the Cinelli–Hazlett contour per scope and the robustness value (Chapter 8) |
 | `007_optimization` *(single `spend` treatment with `optimize=True`)* | spend, incremental KPI and ROI before/after, and the yearly matrix (Chapter 9) |
-| `roi_output_* (<treatment>)` *(non-`spend` treatments with spend & sales columns)* | amount-based ROI by month, by geo (`geo_col`), by item (`item_col`), updated priors, and optimization (single treatment, `optimize=True`) |
+| `roi_output_* (<treatment>)` *(non-`spend` treatments with spend & sales columns, once per base channel)* | amount-based ROI by month, by geo (`geo_col`), by item (`item_col`), updated priors, and optimization (single treatment, `optimize=True`); secondary lags skip `roi_output/` and appear in the omitted-tabs note |
 
 Tabs whose inputs or options are unset (including `000_saturation`) are omitted
 from the tab bar and listed with their reason in a single-line note directly
@@ -897,7 +902,8 @@ already money-on-money; for the other types it is not:
 | `"price"` | incremental sales per currency unit of the **gap** `benchmark price − price` (the pipeline builds the gap from the `benchmark` of `treatment_types`, e.g. `{"type": "price", "benchmark": "q_95"}`; the group maximum by default) | amount-based ROI = incremental sales ÷ price investment (`quantity × gap`, built automatically from `sales_col` when no cost column is given) | generated |
 
 Non-spend treatments without the two mappings run, but skip the ROI output
-and the optimization with a warning. A `percentage` treatment holds rates
+and optimization with a warning once per base channel (secondary lags skip
+`roi_output/` without duplicate warnings). A `percentage` treatment holds rates
 with `0 ≤ rate < 1`; `create_amount_from_pct` builds a cost column from a rate
 when you do not have one (`sales × rate / (1 − rate)`; it raises for a rate
 of 1 or more). A `price` treatment is estimated as the gap from a

@@ -139,6 +139,43 @@ class FeaturesTest(unittest.TestCase):
       self.assertIn(name, out.columns)
       self.assertEqual(features.split_lag(name), ("tv", lag))
 
+  def test_primary_treatments_picks_smallest_lag_per_base_channel(self):
+    """One representative per base channel, regardless of input order."""
+    self.assertEqual(
+        features.primary_treatments(
+            ["imp", "imp_l1", "imp_l2", "imp_l3", "imp_l4"]
+        ),
+        ["imp"],
+    )
+    self.assertEqual(
+        features.primary_treatments(["imp_l2", "imp", "imp_l1"]),
+        ["imp"],
+    )
+    self.assertEqual(
+        features.primary_treatments(["imp", "imp_l1", "grp", "grp_l1"]),
+        ["imp", "grp"],
+    )
+    self.assertEqual(
+        features.primary_treatments(
+            ["price_gap", "price_gap_l1", "price_gap_l2"]
+        ),
+        ["price_gap"],
+    )
+    # A channel with only lagged treatments keeps its lowest-order lag once.
+    self.assertEqual(
+        features.primary_treatments(["discount_l1"]),
+        ["discount_l1"],
+    )
+    self.assertEqual(
+        features.primary_treatments(["discount_l2", "discount_l1"]),
+        ["discount_l1"],
+    )
+    self.assertEqual(
+        features.primary_treatments(["imp", "imp", "imp_l1"]),
+        ["imp"],
+    )
+    self.assertEqual(features.primary_treatments([]), [])
+
   def test_create_amount_from_pct(self):
     """The amount given away is ``sales * d / (1 - d)``."""
     df = pd.DataFrame({

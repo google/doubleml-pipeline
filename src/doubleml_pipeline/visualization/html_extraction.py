@@ -119,6 +119,7 @@ def _roi_inputs_omit_reason(
     treatment: str,
     metadata: dict[str, Any],
     treatment_spend_cols: dict[str, Any],
+    is_secondary_lag: bool = False,
 ) -> str | None:
   """Returns why non-spend ROI outputs are unavailable, or None if available.
 
@@ -126,6 +127,10 @@ def _roi_inputs_omit_reason(
   absent only ``treatment_spend_cols`` is checked so legacy reports keep
   rendering their ROI tabs.
   """
+  if is_secondary_lag:
+    return (
+        "lagged treatment; ROI outputs are generated once per base channel"
+    )
   has_spend_col = bool(treatment_spend_cols.get(treatment))
   has_sales_col = (
       bool(metadata.get("sales_col")) if "sales_col" in metadata else True
@@ -697,6 +702,31 @@ def generate_html_report(output_dir: str) -> str | None:
         for ttype in treatment_types.values()
     )
 
+  primary_treatment_list = features.primary_treatments(
+      treatment_cols or list(treatment_types)
+  )
+  primary_treatments = set(primary_treatment_list)
+  if primary_treatment_list:
+    spend_col_treatments = primary_treatment_list
+    spend_total_treatments = primary_treatment_list
+  else:
+    spend_col_treatments = features.primary_treatments(
+        t for t, col in treatment_spend_cols.items() if col
+    )
+    spend_total_treatments = features.primary_treatments(
+        t for t, v in treatment_spend_totals.items() if v is not None
+    )
+  primary_spend_cols = [
+      treatment_spend_cols[t]
+      for t in spend_col_treatments
+      if treatment_spend_cols.get(t)
+  ]
+  primary_spend_total_keys = [
+      t
+      for t in spend_total_treatments
+      if treatment_spend_totals.get(t) is not None
+  ]
+
   def extract_metrics_from_row(
       row, key, dim_col=None, dim_val=None, ch="Total"
   ):
@@ -711,11 +741,14 @@ def generate_html_report(output_dir: str) -> str | None:
       if ch == "Total":
         if dim_col and df_1a is not None and dim_col in df_1a.columns:
           val_df = df_1a[df_1a[dim_col].astype(str) == str(dim_val)]
-          for s_col in treatment_spend_cols.values():
+          for s_col in primary_spend_cols:
             if s_col in val_df.columns:
               input_spend += float(val_df[s_col].sum())
         else:
-          input_spend = sum(float(v) for v in treatment_spend_totals.values())
+          input_spend = sum(
+              float(treatment_spend_totals[t])
+              for t in primary_spend_total_keys
+          )
       else:
         s_col = treatment_spend_cols.get(ch)
         if dim_col and df_1a is not None and dim_col in df_1a.columns:
@@ -1430,14 +1463,20 @@ def generate_html_report(output_dir: str) -> str | None:
   else:
     omit_tab("006_sensitivity", "run_sensitivity is False")
 
-  # Non-spend treatments whose ROI outputs are eligible.
+  # Non-spend treatments whose ROI outputs are eligible (using the
+  # `primary_treatments` set derived from `treatment_cols` above).
   non_spend_treatments = [
       t
       for t, ttype in treatment_types.items()
       if ttype in io.NON_SPEND_TREATMENT_TYPES
   ]
   non_spend_roi_omit = {
-      t: _roi_inputs_omit_reason(t, metadata, treatment_spend_cols)
+      t: _roi_inputs_omit_reason(
+          t,
+          metadata,
+          treatment_spend_cols,
+          is_secondary_lag=t not in primary_treatments,
+      )
       for t in non_spend_treatments
   }
   has_non_spend_opt_tab = can_optimize and any(

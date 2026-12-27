@@ -14,6 +14,7 @@
 
 """Module providing feature engineering utilities such as lag generation."""
 
+from collections.abc import Iterable
 import re
 from typing import List, Optional, Tuple, Union
 
@@ -47,6 +48,32 @@ def split_lag(column: str) -> Tuple[str, int]:
   if not match:
     return str(column), 0
   return match.group("base"), int(match.group("lag"))
+
+
+def primary_treatments(columns: Iterable[str]) -> list[str]:
+  """Returns one representative treatment per base channel (smallest lag order).
+
+  When a base treatment appears alongside its lags (for example ``imp``,
+  ``imp_l1``, ``imp_l2``), only the base treatment (lag ``0``) is kept so spend
+  totals and non-spend ROI chart folders are not duplicated per lag. When a
+  channel appears only as lagged columns (for example ``discount_l1`` alone, or
+  ``discount_l1`` and ``discount_l2``), the lowest-order lag is kept so its
+  spend is still counted once.
+
+  Args:
+    columns: Treatment column names.
+
+  Returns:
+    Representative treatment names, one per base channel, ordered by first
+    appearance of each base channel.
+  """
+  best_by_base: dict[str, tuple[int, str]] = {}
+  for col in columns:
+    base, lag = split_lag(col)
+    prev = best_by_base.get(base)
+    if prev is None or lag < prev[0]:
+      best_by_base[base] = (lag, col)
+  return [col for _, col in best_by_base.values()]
 
 
 def create_lagged_features(

@@ -43,6 +43,7 @@ and the hyperparameter-policy tests in test_hparam_policy.py.
 import contextlib
 import copy
 import io
+import json
 import math
 import os
 import re
@@ -56,7 +57,9 @@ import warnings
 from doubleml_pipeline import workflow
 from doubleml_pipeline.evaluation import alpha_selection
 from doubleml_pipeline.evaluation import runner
+from doubleml_pipeline.models import flaml_dml
 from doubleml_pipeline.models import saturation
+from doubleml_pipeline.preprocessing import features
 from doubleml_pipeline.preprocessing import scalers
 from doubleml_pipeline.test import helpers
 import numpy as np
@@ -2267,6 +2270,747 @@ class Phase1ScalerTest(unittest.TestCase):
         df_orig_lin["population"] * prep_lin.df_norm["spend"]
     )
     self.assertLess(float(ratio_per_pop.std()), 1e-10)
+
+
+class NonSpendLagPhase4Test(unittest.TestCase):
+  """Phase 4 skips redundant lag ROI chart sets and counts base spend once."""
+
+  def _make_panel(self, seed: int = 11) -> pd.DataFrame:
+    """Builds a synthetic two-geo weekly panel with 1- and 2-period lags."""
+    rng = np.random.default_rng(seed)
+    dates = pd.date_range("2024-01-07", periods=12, freq="7D")
+    rows = []
+    for geo in ("East", "West"):
+      for d in dates:
+        x1 = float(rng.normal())
+        imp = float(rng.uniform(50.0, 200.0))
+        spend = imp * 0.5
+        tv_spend = float(rng.uniform(40.0, 120.0))
+        discount = float(rng.uniform(0.05, 0.25))
+        price = float(rng.uniform(80.0, 100.0))
+        sales = (
+            500.0
+            + 2.0 * imp
+            + 1.5 * tv_spend
+            + 10.0 * x1
+            + float(rng.normal(0, 5.0))
+        )
+        discount_cost = sales * discount / (1.0 - discount)
+        rows.append({
+            "date": d,
+            "geo": geo,
+            "X1": x1,
+            "imp": imp,
+            "spend": spend,
+            "tv_spend": tv_spend,
+            "discount": discount,
+            "discount_cost": discount_cost,
+            "price": price,
+            "sales": sales,
+        })
+    return features.create_lagged_features(
+        pd.DataFrame(rows),
+        columns=[
+            "imp",
+            "spend",
+            "tv_spend",
+            "discount",
+            "discount_cost",
+            "price",
+        ],
+        periods=[1, 2],
+        date_col="date",
+        unit_col="geo",
+        na_fill=True,
+    ).reset_index(drop=True)
+
+  def _run_with_mocked_plots(
+      self, orch: workflow.CausalWorkflowOrchestrator, df: pd.DataFrame
+  ):
+    """Runs the pipeline with deterministic OLS fits and mocked plot calls."""
+    scaler = scalers.CausalDataScaler(standardize_cols=["X1"])
+    with mock.patch.object(
+        flaml_dml.FlamlRegressorDoubleML, "fit", helpers.deterministic_fit
+    ), mock.patch.object(
+        workflow.plots, "generate_roi_charts", autospec=True
+    ) as mock_roi_charts, mock.patch.object(
+        workflow.plots, "plot_incremental_kpi_line", autospec=True
+    ), mock.patch.object(
+        workflow.plots, "plot_incremental_kpi_bar_stacked", autospec=True
+    ), mock.patch.object(
+        workflow.plots, "plot_roi_timeseries_bar", autospec=True
+    ), mock.patch.object(
+        workflow.plots, "plot_entity_roi_comparison", autospec=True
+    ), mock.patch.object(
+        workflow.plots,
+        "plot_cate_scatter_matrix",
+        autospec=True,
+        return_value={"legend_fontsize": 12},
+    ), mock.patch.object(
+        workflow.plots, "plot_cate_response_curves", autospec=True
+    ), mock.patch.object(
+        workflow.plots, "plot_prior_distributions", autospec=True
+    ), warnings.catch_warnings(record=True) as caught:
+      warnings.simplefilter("always")
+      with contextlib.redirect_stdout(io.StringIO()):
+        orch.run_full_pipeline(df=df, scaler=scaler, top_n=1, n_reps=1)
+    return mock_roi_charts, caught
+
+  def test_phase4_skips_roi_charts_and_updated_prior_for_secondary_lags(self):
+    """Non-spend lags skip roi_output folders while keeping base & CSV ROI."""
+    df = self._make_panel(seed=11)
+    d_cols = ["imp", "imp_l1", "imp_l2"]
+    spend_cols = {"imp": "spend", "imp_l1": "spend_l1", "imp_l2": "spend_l2"}
+
+    with tempfile.TemporaryDirectory() as out_dir:
+      orch = workflow.CausalWorkflowOrchestrator(
+          y_col="sales",
+          d_cols=d_cols,
+          x_cols_list=[
+              ["X1", "imp_l1", "imp_l2"],
+              ["X1", "imp", "imp_l2"],
+              ["X1", "imp", "imp_l1"],
+          ],
+          ml_models_y=["rf"],
+          ml_models_t=["rf"],
+          n_folds_list=[2],
+          output_dir=out_dir,
+          covariates_for_cate_list=[[], [], []],
+          time_budget=1,
+          n_jobs=1,
+          hparam_policy="per_fold",
+          date_col="date",
+          geo_col="geo",
+          run_sensitivity=False,
+          generate_html=True,
+          treatment_types=dict.fromkeys(d_cols, "impressions"),
+          treatment_spend_cols=spend_cols,
+          sales_col="sales",
+          optimize=False,
+      )
+      mock_roi_charts, _ = self._run_with_mocked_plots(orch, df)
+
+      # Only the base treatment generates ROI charts and roi_output folders.
+      self.assertEqual(mock_roi_charts.call_count, 1)
+      called_args = mock_roi_charts.call_args.args
+      self.assertEqual(called_args[4], "spend")
+      self.assertEqual(called_args[5], "estimated_incremental_KPI_imp")
+      self.assertTrue(
+          called_args[6].endswith(os.path.join("roi_output", "imp"))
+      )
+
+      roi_root = os.path.join(
+          out_dir, "step4_consolidated_results", "roi_output"
+      )
+      self.assertTrue(
+          os.path.exists(
+              os.path.join(
+                  roi_root, "imp", "006_updated_prior", "prior_parameters.csv"
+              )
+          )
+      )
+      self.assertFalse(os.path.exists(os.path.join(roi_root, "imp_l1")))
+      self.assertFalse(os.path.exists(os.path.join(roi_root, "imp_l2")))
+
+      # Row-level amount-based ROI stays populated for all treatments in CSV.
+      full_df = pd.read_csv(
+          os.path.join(
+              out_dir,
+              "step4_consolidated_results",
+              "consolidated_1a_full_df.csv",
+          )
+      )
+      for col in d_cols:
+        self.assertIn(f"roi_amount_based_{col}", full_df.columns)
+      np.testing.assert_allclose(
+          full_df["total_input_aggregate"].to_numpy(),
+          df["imp"].to_numpy(),
+          rtol=1e-6,
+          atol=1e-6,
+      )
+      geo_summary = pd.read_csv(
+          os.path.join(
+              out_dir,
+              "step4_consolidated_results",
+              "consolidated_3b_summary_geo.csv",
+          )
+      )
+      for geo in ("East", "West"):
+        geo_total = geo_summary[
+            (geo_summary["geo"] == geo) & (geo_summary["Channel"] == "Total")
+        ].iloc[0]
+        self.assertAlmostEqual(
+            float(geo_total["total_input"]),
+            float(df.loc[df["geo"] == geo, "imp"].sum()),
+            places=5,
+        )
+
+      # Generated HTML report counts base spend once and omits lag ROI tabs.
+      report_path = os.path.join(out_dir, "imp-imp_l1-imp_l2_sales.html")
+      with open(report_path, encoding="utf-8") as fh:
+        html = fh.read()
+      metrics = json.loads(
+          re.search(r"const summaryMetrics = (.*);\n", html).group(1)
+      )
+      expected_total_spend = int(round(float(df["spend"].sum())))
+      expected_east_spend = int(
+          round(float(df.loc[df["geo"] == "East", "spend"].sum()))
+      )
+      self.assertEqual(metrics["total"]["input_spend"], expected_total_spend)
+      self.assertEqual(metrics["geo:East"]["input_spend"], expected_east_spend)
+      self.assertIn("roi_output_001_time_series_charts (imp)", html)
+      self.assertNotIn("roi_output_001_time_series_charts (imp_l1)", html)
+      self.assertNotIn("roi_output_001_time_series_charts (imp_l2)", html)
+      self.assertIn("roi_output_001..007 (imp_l1)", html)
+      self.assertIn("roi_output_001..007 (imp_l2)", html)
+
+  def test_phase4_non_spend_lags_without_sales_col_warns_once_and_skips(self):
+    """Missing sales_col skips all lags symmetrically and warns once for base."""
+    df = self._make_panel(seed=13)
+    d_cols = ["imp", "imp_l1"]
+    spend_cols = {"imp": "spend", "imp_l1": "spend_l1"}
+
+    with tempfile.TemporaryDirectory() as out_dir:
+      orch = workflow.CausalWorkflowOrchestrator(
+          y_col="sales",
+          d_cols=d_cols,
+          x_cols_list=[["X1", "imp_l1"], ["X1", "imp"]],
+          ml_models_y=["rf"],
+          ml_models_t=["rf"],
+          n_folds_list=[2],
+          output_dir=out_dir,
+          covariates_for_cate_list=[[], []],
+          time_budget=1,
+          n_jobs=1,
+          hparam_policy="per_fold",
+          date_col="date",
+          geo_col="geo",
+          run_sensitivity=False,
+          generate_html=True,
+          treatment_types=dict.fromkeys(d_cols, "impressions"),
+          treatment_spend_cols=spend_cols,
+          sales_col=None,
+          optimize=False,
+      )
+      mock_roi_charts, caught = self._run_with_mocked_plots(orch, df)
+      self.assertEqual(mock_roi_charts.call_count, 0)
+      skip_warnings = [
+          str(w.message)
+          for w in caught
+          if "Skipping ROI output and optimization" in str(w.message)
+      ]
+      self.assertEqual(len(skip_warnings), 1)
+      self.assertIn("'imp'", skip_warnings[0])
+      full_df = pd.read_csv(
+          os.path.join(
+              out_dir,
+              "step4_consolidated_results",
+              "consolidated_1a_full_df.csv",
+          )
+      )
+      self.assertNotIn("roi_amount_based_imp", full_df.columns)
+      self.assertNotIn("roi_amount_based_imp_l1", full_df.columns)
+
+  def test_phase4_percentage_lags_deduplicate_spend_and_roi_charts(self):
+    """Percentage lags count base discount cost once and skip lag ROI folders."""
+    df = self._make_panel(seed=15)
+    d_cols = ["discount", "discount_l1"]
+    spend_cols = {
+        "discount": "discount_cost",
+        "discount_l1": "discount_cost_l1",
+    }
+
+    with tempfile.TemporaryDirectory() as out_dir:
+      orch = workflow.CausalWorkflowOrchestrator(
+          y_col="sales",
+          d_cols=d_cols,
+          x_cols_list=[["X1", "discount_l1"], ["X1", "discount"]],
+          ml_models_y=["rf"],
+          ml_models_t=["rf"],
+          n_folds_list=[2],
+          output_dir=out_dir,
+          covariates_for_cate_list=[[], []],
+          time_budget=1,
+          n_jobs=1,
+          hparam_policy="per_fold",
+          date_col="date",
+          geo_col="geo",
+          run_sensitivity=False,
+          generate_html=True,
+          treatment_types=dict.fromkeys(d_cols, "percentage"),
+          treatment_spend_cols=spend_cols,
+          sales_col="sales",
+          optimize=False,
+      )
+      mock_roi_charts, _ = self._run_with_mocked_plots(orch, df)
+      self.assertEqual(mock_roi_charts.call_count, 1)
+      self.assertEqual(mock_roi_charts.call_args.args[4], "discount_cost")
+      roi_root = os.path.join(
+          out_dir, "step4_consolidated_results", "roi_output"
+      )
+      self.assertTrue(os.path.exists(os.path.join(roi_root, "discount")))
+      self.assertFalse(os.path.exists(os.path.join(roi_root, "discount_l1")))
+      report_path = os.path.join(out_dir, "discount-discount_l1_sales.html")
+      with open(report_path, encoding="utf-8") as fh:
+        html = fh.read()
+      metrics = json.loads(
+          re.search(r"const summaryMetrics = (.*);\n", html).group(1)
+      )
+      self.assertEqual(
+          metrics["total"]["input_spend"],
+          int(round(float(df["discount_cost"].sum()))),
+      )
+
+  def test_phase4_price_benchmark_lags_deduplicate_investment_and_roi_charts(
+      self,
+  ):
+    """Price lags auto-generate investment cols but emit ROI charts for base only."""
+    df = self._make_panel(seed=17)
+    d_cols = ["price", "price_l1", "price_l2"]
+
+    with tempfile.TemporaryDirectory() as out_dir:
+      orch = workflow.CausalWorkflowOrchestrator(
+          y_col="sales",
+          d_cols=d_cols,
+          x_cols_list=[["X1"], ["X1"], ["X1"]],
+          ml_models_y=["rf"],
+          ml_models_t=["rf"],
+          n_folds_list=[2],
+          output_dir=out_dir,
+          covariates_for_cate_list=[[], [], []],
+          time_budget=1,
+          n_jobs=1,
+          hparam_policy="per_fold",
+          date_col="date",
+          geo_col="geo",
+          run_sensitivity=False,
+          generate_html=True,
+          treatment_types={
+              "price": {"type": "price", "benchmark": "q_95"},
+              "price_l1": "price",
+              "price_l2": "price",
+          },
+          sales_col="sales",
+          optimize=False,
+      )
+      mock_roi_charts, _ = self._run_with_mocked_plots(orch, df)
+
+      self.assertEqual(mock_roi_charts.call_count, 1)
+      called_args = mock_roi_charts.call_args.args
+      self.assertEqual(called_args[4], "price_investment")
+      self.assertEqual(called_args[5], "estimated_incremental_KPI_price_gap")
+      self.assertTrue(
+          called_args[6].endswith(os.path.join("roi_output", "price_gap"))
+      )
+
+      roi_root = os.path.join(
+          out_dir, "step4_consolidated_results", "roi_output"
+      )
+      self.assertTrue(
+          os.path.exists(
+              os.path.join(
+                  roi_root,
+                  "price_gap",
+                  "006_updated_prior",
+                  "prior_parameters.csv",
+              )
+          )
+      )
+      self.assertFalse(os.path.exists(os.path.join(roi_root, "price_gap_l1")))
+      self.assertFalse(os.path.exists(os.path.join(roi_root, "price_gap_l2")))
+
+      full_df = pd.read_csv(
+          os.path.join(
+              out_dir,
+              "step4_consolidated_results",
+              "consolidated_1a_full_df.csv",
+          )
+      )
+      for col in ("price_gap", "price_gap_l1", "price_gap_l2"):
+        self.assertIn(f"roi_amount_based_{col}", full_df.columns)
+
+      report_path = os.path.join(
+          out_dir, "price_gap-price_gap_l1-price_gap_l2_sales.html"
+      )
+      with open(report_path, encoding="utf-8") as fh:
+        html = fh.read()
+      metrics = json.loads(
+          re.search(r"const summaryMetrics = (.*);\n", html).group(1)
+      )
+      expected_inv = int(round(float(full_df["price_investment"].sum())))
+      self.assertEqual(metrics["total"]["input_spend"], expected_inv)
+      self.assertIn("roi_output_001_time_series_charts (price_gap)", html)
+      self.assertNotIn("roi_output_001_time_series_charts (price_gap_l1)", html)
+
+  def test_phase4_mixed_spend_and_non_spend_lags_deduplicate_totals_and_charts(
+      self,
+  ):
+    """Mixed spend + non-spend lags count each base once and skip lag ROI charts."""
+    df = self._make_panel(seed=19)
+    d_cols = ["tv_spend", "tv_spend_l1", "imp", "imp_l1"]
+
+    with tempfile.TemporaryDirectory() as out_dir:
+      orch = workflow.CausalWorkflowOrchestrator(
+          y_col="sales",
+          d_cols=d_cols,
+          x_cols_list=[["X1"]] * 4,
+          ml_models_y=["rf"],
+          ml_models_t=["rf"],
+          n_folds_list=[2],
+          output_dir=out_dir,
+          covariates_for_cate_list=[[]] * 4,
+          time_budget=1,
+          n_jobs=1,
+          hparam_policy="per_fold",
+          date_col="date",
+          geo_col="geo",
+          run_sensitivity=False,
+          generate_html=True,
+          treatment_types={
+              "tv_spend": "spend",
+              "tv_spend_l1": "spend",
+              "imp": "impressions",
+              "imp_l1": "impressions",
+          },
+          treatment_spend_cols={"imp": "spend", "imp_l1": "spend_l1"},
+          sales_col="sales",
+          optimize=False,
+      )
+      mock_roi_charts, _ = self._run_with_mocked_plots(orch, df)
+
+      self.assertEqual(mock_roi_charts.call_count, 1)
+      self.assertEqual(mock_roi_charts.call_args.args[4], "spend")
+      roi_root = os.path.join(
+          out_dir, "step4_consolidated_results", "roi_output"
+      )
+      self.assertTrue(os.path.exists(os.path.join(roi_root, "imp")))
+      self.assertFalse(os.path.exists(os.path.join(roi_root, "imp_l1")))
+
+      summary_df = pd.read_csv(
+          os.path.join(
+              out_dir,
+              "step4_consolidated_results",
+              "consolidated_3b_summary.csv",
+          )
+      )
+      total_row = summary_df[summary_df["Channel"] == "Total"].iloc[0]
+      self.assertAlmostEqual(
+          float(total_row["total_input"]),
+          float(df["tv_spend"].sum() + df["imp"].sum()),
+          places=5,
+      )
+
+  def test_phase4_solo_lag_keeps_total_input_priors_and_roi_outputs(self):
+    """A solo lag without its base keeps non-zero totals, priors, and ROI charts."""
+    df = self._make_panel(seed=23).drop(columns=["discount", "discount_cost"])
+    d_cols = ["discount_l1"]
+
+    with tempfile.TemporaryDirectory() as out_dir:
+      orch = workflow.CausalWorkflowOrchestrator(
+          y_col="sales",
+          d_cols=d_cols,
+          x_cols_list=[["X1"]],
+          ml_models_y=["rf"],
+          ml_models_t=["rf"],
+          n_folds_list=[2],
+          output_dir=out_dir,
+          covariates_for_cate_list=[[]],
+          time_budget=1,
+          n_jobs=1,
+          hparam_policy="per_fold",
+          date_col="date",
+          geo_col="geo",
+          run_sensitivity=False,
+          generate_html=True,
+          treatment_types={"discount_l1": "percentage"},
+          treatment_spend_cols={"discount_l1": "discount_cost_l1"},
+          sales_col="sales",
+          optimize=False,
+      )
+      mock_roi_charts, _ = self._run_with_mocked_plots(orch, df)
+
+      self.assertEqual(mock_roi_charts.call_count, 1)
+      self.assertEqual(mock_roi_charts.call_args.args[4], "discount_cost_l1")
+      summary_df = pd.read_csv(
+          os.path.join(
+              out_dir,
+              "step4_consolidated_results",
+              "consolidated_3b_summary.csv",
+          )
+      )
+      total_row = summary_df[summary_df["Channel"] == "Total"].iloc[0]
+      self.assertAlmostEqual(
+          float(total_row["total_input"]),
+          float(df["discount_l1"].sum()),
+          places=5,
+      )
+      prior_csv = os.path.join(
+          out_dir,
+          "step4_consolidated_results",
+          "graph",
+          "005_prior",
+          "prior_parameters.csv",
+      )
+      self.assertTrue(os.path.exists(prior_csv))
+      full_df = pd.read_csv(
+          os.path.join(
+              out_dir,
+              "step4_consolidated_results",
+              "consolidated_1a_full_df.csv",
+          )
+      )
+      self.assertIn("mu", orch.extract_priors(full_df, "discount"))
+
+  def test_phase4_lag_only_priors_ignore_unmodeled_base_column_in_df(self):
+    """Lag-only priors divide by the modeled lag even when base stays in df."""
+    df = self._make_panel(seed=29)
+    # Keep unmodeled lag-0 `imp` in df, zeroed whenever modeled `imp_l1 > 0`.
+    df.loc[df["imp_l1"] > 0, "imp"] = 0.0
+
+    with tempfile.TemporaryDirectory() as out_dir:
+      orch = workflow.CausalWorkflowOrchestrator(
+          y_col="sales",
+          d_cols=["imp_l1"],
+          x_cols_list=[["X1"]],
+          ml_models_y=["rf"],
+          ml_models_t=["rf"],
+          n_folds_list=[2],
+          output_dir=out_dir,
+          covariates_for_cate_list=[[]],
+          time_budget=1,
+          n_jobs=1,
+          hparam_policy="per_fold",
+          date_col="date",
+          geo_col="geo",
+          run_sensitivity=False,
+          generate_html=False,
+          treatment_types={"imp_l1": "impressions"},
+          treatment_spend_cols={"imp_l1": "spend_l1"},
+          sales_col="sales",
+          optimize=False,
+      )
+      self._run_with_mocked_plots(orch, df)
+
+      full_df = pd.read_csv(
+          os.path.join(
+              out_dir,
+              "step4_consolidated_results",
+              "consolidated_1a_full_df.csv",
+          )
+      )
+      self.assertIn("imp", full_df.columns)
+      ts_df = full_df.groupby("date", observed=False).sum(numeric_only=True)
+      mask = ts_df["imp_l1"] > 0
+      expected_mu = float(
+          (
+              ts_df.loc[mask, "estimated_incremental_KPI_imp_l1"]
+              / ts_df.loc[mask, "imp_l1"]
+          ).mean()
+      )
+
+      prior_df = pd.read_csv(
+          os.path.join(
+              out_dir,
+              "step4_consolidated_results",
+              "graph",
+              "005_prior",
+              "prior_parameters.csv",
+          )
+      )
+      roi_row = prior_df[
+          (prior_df["treatment"] == "imp")
+          & (prior_df["type"] == "roi")
+          & (prior_df["distribution"] == "Normal")
+      ]
+      self.assertEqual(len(roi_row), 1)
+      self.assertAlmostEqual(
+          float(roi_row["mu"].iloc[0]), expected_mu, places=6
+      )
+      extracted = orch.extract_priors(full_df, "imp", prior_type="roi")
+      self.assertIn("mu", extracted)
+      self.assertAlmostEqual(float(extracted["mu"]), expected_mu, places=6)
+
+    # Benchmarked lag-only `price_l1` also writes unmodeled `price_gap` into df.
+    df_price = self._make_panel(seed=31)
+    with tempfile.TemporaryDirectory() as out_dir:
+      orch_price = workflow.CausalWorkflowOrchestrator(
+          y_col="sales",
+          d_cols=["price_l1"],
+          x_cols_list=[["X1"]],
+          ml_models_y=["rf"],
+          ml_models_t=["rf"],
+          n_folds_list=[2],
+          output_dir=out_dir,
+          covariates_for_cate_list=[[]],
+          time_budget=1,
+          n_jobs=1,
+          hparam_policy="per_fold",
+          date_col="date",
+          geo_col="geo",
+          run_sensitivity=False,
+          generate_html=False,
+          treatment_types={"price_l1": {"type": "price", "benchmark": "q_95"}},
+          sales_col="sales",
+          optimize=False,
+      )
+      self._run_with_mocked_plots(orch_price, df_price)
+
+      full_price = pd.read_csv(
+          os.path.join(
+              out_dir,
+              "step4_consolidated_results",
+              "consolidated_1a_full_df.csv",
+          )
+      )
+      self.assertIn("price_gap", full_price.columns)
+      ts_p = full_price.groupby("date", observed=False).sum(numeric_only=True)
+      mask_p = ts_p["price_gap_l1"] > 0
+      expected_p_mu = float(
+          (
+              ts_p.loc[mask_p, "estimated_incremental_KPI_price_gap_l1"]
+              / ts_p.loc[mask_p, "price_gap_l1"]
+          ).mean()
+      )
+      unmodeled_mask = ts_p["price_gap"] > 0
+      unmodeled_p_mu = float(
+          (
+              ts_p.loc[unmodeled_mask, "estimated_incremental_KPI_price_gap_l1"]
+              / ts_p.loc[unmodeled_mask, "price_gap"]
+          ).mean()
+      )
+      self.assertNotAlmostEqual(expected_p_mu, unmodeled_p_mu, places=4)
+
+      prior_price = pd.read_csv(
+          os.path.join(
+              out_dir,
+              "step4_consolidated_results",
+              "graph",
+              "005_prior",
+              "prior_parameters.csv",
+          )
+      )
+      roi_row_p = prior_price[
+          (prior_price["treatment"] == "price_gap")
+          & (prior_price["type"] == "roi")
+          & (prior_price["distribution"] == "Normal")
+      ]
+      self.assertEqual(len(roi_row_p), 1)
+      self.assertAlmostEqual(
+          float(roi_row_p["mu"].iloc[0]), expected_p_mu, places=6
+      )
+      extracted_p = orch_price.extract_priors(
+          full_price, "price_gap", prior_type="roi"
+      )
+      self.assertAlmostEqual(float(extracted_p["mu"]), expected_p_mu, places=6)
+
+  def test_phase4_multi_lag_only_excludes_secondary_lag_from_totals_and_roi(
+      self,
+  ):
+    """Multi-lag lag-only run excludes imp_l2 from totals, geo, and roi_output."""
+    df = self._make_panel(seed=37)
+    d_cols = ["imp_l1", "imp_l2"]
+    spend_cols = {"imp_l1": "spend_l1", "imp_l2": "spend_l2"}
+
+    with tempfile.TemporaryDirectory() as out_dir:
+      orch = workflow.CausalWorkflowOrchestrator(
+          y_col="sales",
+          d_cols=d_cols,
+          x_cols_list=[["X1", "imp_l2"], ["X1", "imp_l1"]],
+          ml_models_y=["rf"],
+          ml_models_t=["rf"],
+          n_folds_list=[2],
+          output_dir=out_dir,
+          covariates_for_cate_list=[[], []],
+          time_budget=1,
+          n_jobs=1,
+          hparam_policy="per_fold",
+          date_col="date",
+          geo_col="geo",
+          run_sensitivity=False,
+          generate_html=True,
+          treatment_types=dict.fromkeys(d_cols, "impressions"),
+          treatment_spend_cols=spend_cols,
+          sales_col="sales",
+          optimize=False,
+      )
+      mock_roi_charts, _ = self._run_with_mocked_plots(orch, df)
+
+      self.assertEqual(mock_roi_charts.call_count, 1)
+      called_args = mock_roi_charts.call_args.args
+      self.assertEqual(called_args[4], "spend_l1")
+      self.assertEqual(called_args[5], "estimated_incremental_KPI_imp_l1")
+      self.assertTrue(
+          called_args[6].endswith(os.path.join("roi_output", "imp_l1"))
+      )
+
+      roi_root = os.path.join(
+          out_dir, "step4_consolidated_results", "roi_output"
+      )
+      self.assertTrue(
+          os.path.exists(
+              os.path.join(
+                  roi_root,
+                  "imp_l1",
+                  "006_updated_prior",
+                  "prior_parameters.csv",
+              )
+          )
+      )
+      self.assertFalse(os.path.exists(os.path.join(roi_root, "imp_l2")))
+
+      summary_df = pd.read_csv(
+          os.path.join(
+              out_dir,
+              "step4_consolidated_results",
+              "consolidated_3b_summary.csv",
+          )
+      )
+      total_row = summary_df[summary_df["Channel"] == "Total"].iloc[0]
+      self.assertAlmostEqual(
+          float(total_row["total_input"]), float(df["imp_l1"].sum()), places=5
+      )
+
+      geo_df = pd.read_csv(
+          os.path.join(
+              out_dir,
+              "step4_consolidated_results",
+              "consolidated_3b_summary_geo.csv",
+          )
+      )
+      for geo in ("East", "West"):
+        geo_total = geo_df[
+            (geo_df["geo"] == geo) & (geo_df["Channel"] == "Total")
+        ].iloc[0]
+        self.assertAlmostEqual(
+            float(geo_total["total_input"]),
+            float(df.loc[df["geo"] == geo, "imp_l1"].sum()),
+            places=5,
+        )
+
+      full_df = pd.read_csv(
+          os.path.join(
+              out_dir,
+              "step4_consolidated_results",
+              "consolidated_1a_full_df.csv",
+          )
+      )
+      np.testing.assert_allclose(
+          full_df["total_input_aggregate"].to_numpy(),
+          df["imp_l1"].to_numpy(),
+          rtol=1e-6,
+          atol=1e-6,
+      )
+      ts_df = full_df.groupby("date", observed=False).sum(numeric_only=True)
+      mask = ts_df["imp_l1"] > 0
+      total_kpi = (
+          ts_df["estimated_incremental_KPI_imp_l1"]
+          + ts_df["estimated_incremental_KPI_imp_l2"]
+      )
+      expected_mu = float(
+          (total_kpi.loc[mask] / ts_df.loc[mask, "imp_l1"]).mean()
+      )
+      extracted = orch.extract_priors(full_df, "imp", prior_type="roi")
+      self.assertAlmostEqual(float(extracted["mu"]), expected_mu, places=6)
 
 
 if __name__ == "__main__":
