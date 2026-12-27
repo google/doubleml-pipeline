@@ -215,9 +215,6 @@ def run_phase0(df: pd.DataFrame, seed: int, linear_test_k: float = 1.0):
         random_state=seed,
         se_cluster_labels=df_sel[se_key].astype(str).to_numpy(),
         se_cluster_key=se_key,
-        item_col="item",
-        geo_col="geo",
-        date_col="date",
         fold_key_values=fold_key_values,
         fold_key_names=fold_key_names,
     )
@@ -260,9 +257,6 @@ def run_stage_b(df, family="tanh"):
         n_jobs=1,
         se_cluster_labels=df["geo"].to_numpy(),
         se_cluster_key="geo",
-        item_col="item",
-        geo_col="geo",
-        date_col="date",
     )
 
 

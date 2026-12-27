@@ -3445,7 +3445,7 @@ the split.
 
 ### Function: `select_alpha`
 
-#### `select_alpha(df_sel, y_col, d_col, x_cols, basis_builder, scaler, family, saturation_cfg, selection_cfg, cluster_labels, ml_models_y, ml_models_t, time_budget, n_jobs=-1, progress_dir=None, random_state=0, divisor=None, normalization='none', n_total=None, se_cluster_labels=None, se_cluster_key=None, item_col=None, geo_col=None, date_col=None, fold_key_values=None, fold_key_names=None, t_ref=None, t_max=None) -> AlphaSelectionResult`
+#### `select_alpha(df_sel, y_col, d_col, x_cols, basis_builder, scaler, family, saturation_cfg, selection_cfg, cluster_labels, ml_models_y, ml_models_t, time_budget, n_jobs=-1, progress_dir=None, random_state=0, divisor=None, normalization='none', n_total=None, se_cluster_labels=None, se_cluster_key=None, fold_key_values=None, fold_key_names=None, t_ref=None, t_max=None) -> AlphaSelectionResult`
 
 With `fold_key_values` (the per-row `(k1, k2)` of `D_sel`) the per-seed folds
 are cell-level (`cell_kfold`); without it they are built on
@@ -3521,9 +3521,6 @@ Stage B end to end:
     `fold_key_values` is `None` (otherwise the decision uses the two-way se
     on the two fold keys). `None` means an iid SE.
 -   `se_cluster_key` *(Optional[str])*: name of that key (reported only).
--   `item_col` / `geo_col` / `date_col` *(Optional[str])*: used to build the
-    RidgeCV small-sample features: one-hot item/geo plus annual Fourier
-    terms.
 -   `t_ref` *(Optional[float])*: `T_ref` on the same `T / divisor`
     scale as the treatment Stage B sees. Must be finite and `> 0`.
 -   `t_max` *(Optional[float])*: `T_max`, the right end of the T-basis
@@ -3752,9 +3749,11 @@ alpha, so by default no AutoML is run:
     `sklearn.multioutput.MultiOutputRegressor` for a learner without native
     multi-output support.
 -   **Small-sample switch**: when `n_sel < small_sample_threshold` (default
-    2000), both models become `RidgeCV`. The features are standardized numeric
-    covariates with cubic B-splines (5 df), one-hot item / geo, and annual
-    Fourier terms of order 3.
+    2000), both models become `RidgeCV` on the exact same numeric `x_cols`
+    matrix as the other Stage B learners (no implicit `item_col` / `geo_col`
+    dummies or `date_col` Fourier terms). Columns with more than
+    `SPLINE_DF + 1` distinct values inside the training fold are expanded with
+    per-fold cubic B-splines (5 df) alongside the raw columns and standardized.
 
 XGBoost is imported lazily. If XGBoost >= 2.0 is not importable, a
 `UserWarning` is emitted and scikit-learn stand-ins with approximately
@@ -3772,7 +3771,7 @@ subsample`). This is the case for environments that only ship XGBoost 1.5.1.
 `n_estimators=500`, `min_child_weight=10`, `subsample=0.8`,
 `colsample_bytree=0.8`, `reg_lambda=5`), `DEFAULT_EARLY_STOPPING_ROUNDS = 30`,
 `INTERNAL_VALIDATION_FRACTION = 0.1`, `DEFAULT_SMALL_SAMPLE_THRESHOLD = 2000`,
-`FOURIER_ORDER = 3`, `SPLINE_DF = 5`, `SPLINE_DEGREE = 3`,
+`SPLINE_DF = 5`, `SPLINE_DEGREE = 3`,
 `MIN_XGBOOST_VERSION = (2, 0)`.
 
 ### Function: `default_learner_config`
@@ -3802,22 +3801,11 @@ Merges a user `learners` block onto the defaults. A `y_model` / `t_model`
 Lazily imports XGBoost and checks the >= 2.0 requirement. Returns
 `(module_or_None, reason)`, where `reason` is empty when XGBoost is usable.
 
-### Function: `build_small_sample_features`
-
-#### `build_small_sample_features(df, x_cols, item_col=None, geo_col=None, date_col=None) -> Tuple[np.ndarray, List[int], List[str]]`
-
-Builds the RidgeCV feature matrix: raw numeric covariates, one-hot
-`item_col` / `geo_col`, and `sin/cos(2*pi*k*doy/365.25)` for `k = 1..3`.
-Returns `(matrix, spline_col_indices, column_names)`. The B-splines of the
-continuous covariates (those with more than `SPLINE_DF + 1` distinct values)
-are added inside the learner, so their knots are fitted within the training
-fold.
-
 ### Class: `StageBLearners`
 
 Dataclass holding the resolved pair of learners: `y_learner`, `t_learner`
-*(StageBLearner)*, `small_sample` *(bool)*, `uses_small_sample_features`
-*(bool)*, `messages` *(List[str])*. `describe()` returns the JSON `learners`
+*(StageBLearner)*, `small_sample` *(bool)*, `messages` *(List[str])*.
+`describe()` returns the JSON `learners`
 entry with the keys `y_model`, `t_model` and `small_sample_switch`.
 
 Each learner implements `fit_predict(x_train, y_train, groups_train, x_all,
@@ -3835,9 +3823,11 @@ seed) -> np.ndarray` and `describe() -> dict` (the interface is the
     stand-in (one native multi-output `RandomForestRegressor`).
 -   `GenericSklearnLearner(class_path, params)` — a user-configured
     `module.Class` estimator.
--   `RidgeCVLearner(spline_cols, n_features)` — the small-sample switch:
-    `SplineTransformer` (cubic, 5 df) on `spline_cols` → `StandardScaler` →
-    `RidgeCV(alphas=logspace(-3, 3, 13))`, one model for the `J` outputs.
+-   `RidgeCVLearner()` — the small-sample switch: per-fold
+    `SplineTransformer` (cubic, 5 df) on training-fold `x_cols` columns with
+    more than `SPLINE_DF + 1` distinct values alongside the raw `x_cols` →
+    `StandardScaler` → `RidgeCV(alphas=logspace(-3, 3, 13))`, one model for the
+    `J` outputs.
 
 ### Function: `cluster_validation_split`
 
@@ -3850,7 +3840,7 @@ fewer than four rows.
 
 ### Function: `resolve_stage_b_learners`
 
-#### `resolve_stage_b_learners(learner_cfg, n_sel, small_sample_spline_cols=(), small_sample_n_features=0) -> StageBLearners`
+#### `resolve_stage_b_learners(learner_cfg, n_sel) -> StageBLearners`
 
 Resolves the fixed learners from a resolved config. It returns RidgeCV for
 both nuisances when `n_sel < small_sample_threshold` **and**

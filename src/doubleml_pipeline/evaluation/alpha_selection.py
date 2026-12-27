@@ -2299,9 +2299,6 @@ def select_alpha(
     n_total: Optional[int] = None,
     se_cluster_labels: Optional[np.ndarray] = None,
     se_cluster_key: Optional[str] = None,
-    item_col: Optional[str] = None,
-    geo_col: Optional[str] = None,
-    date_col: Optional[str] = None,
     fold_key_values: Optional[Tuple[np.ndarray, np.ndarray]] = None,
     fold_key_names: Optional[Tuple[str, str]] = None,
     t_ref: Optional[float] = None,
@@ -2366,9 +2363,6 @@ def select_alpha(
       (``se_one_way``), which is the decision se only when the two adopted
       keys are not available (``fold_key_values is None``); ``None`` -> iid.
     se_cluster_key: Name of that key (reported only).
-    item_col: Item column (RidgeCV small-sample features).
-    geo_col: Geo column (RidgeCV small-sample features).
-    date_col: Date column (RidgeCV seasonal Fourier terms).
     fold_key_values: The ``(k1, k2)`` values per row of
       ``df_sel``.  When given, the per-seed folds are cell-level
       (:func:`cell_kfold`, the round-robin rule with ``M = K``) AND the se of
@@ -2603,17 +2597,7 @@ def select_alpha(
          ml_models_y, ml_models_t, time_budget, selection_cfg, n_total,
          n_jobs, progress_dir, random_state, rng, messages)
   else:
-    if n_obs < int(learner_cfg["small_sample_threshold"]) and str(
-        learner_cfg["small_sample_model"]
-    ).lower() in ("ridge_cv", "ridgecv", "ridge"):
-      x_fit, spline_cols, _ = saturation.build_small_sample_features(
-          df_norm, list(x_cols), item_col, geo_col, date_col
-      )
-    else:
-      x_fit, spline_cols = x_values, []
-    learners = saturation.resolve_stage_b_learners(
-        learner_cfg, n_obs, spline_cols, x_fit.shape[1]
-    )
+    learners = saturation.resolve_stage_b_learners(learner_cfg, n_obs)
     messages.extend(learners.messages)
     groups = np.asarray(cluster_labels)
     fit_jobs = _cross_fit_jobs(seed_partitions, k_folds)
@@ -2624,7 +2608,7 @@ def select_alpha(
       with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         preds = learner.fit_predict(
-            x_fit[train], target[train], groups[train], x_fit[held_out],
+            x_values[train], target[train], groups[train], x_values[held_out],
             seed=int(random_state * 10007 + 1000 * s + k),
         )
       _touch(

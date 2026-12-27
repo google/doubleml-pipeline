@@ -88,10 +88,10 @@ Stage B nuisance learners (``alpha_selection.learners``):
   ``xgboost.XGBRegressor(multi_strategy="multi_output_tree")`` with ``J``
   outputs (XGBoost >= 2.0; wrapping in ``MultiOutputRegressor`` is not
   allowed); small-sample switch: when ``n_sel < small_sample_threshold``
-  (default 2000) both models become ``RidgeCV`` on one-hot(item, geo) +
-  annual Fourier terms (order 3) + numeric covariates and their cubic
-  B-splines (5 df) (:func:`resolve_learner_config`,
-  :func:`resolve_stage_b_learners`, :func:`build_small_sample_features`).
+  (default 2000) both models become ``RidgeCV`` on the caller's ``x_cols``
+  only, with per-fold cubic B-splines (5 df) for continuous columns having
+  more than ``SPLINE_DF + 1`` distinct values
+  (:func:`resolve_learner_config`, :func:`resolve_stage_b_learners`).
 * XGBoost is imported lazily.  When XGBoost >= 2.0 is not importable (e.g.
   an environment that only ships xgboost 1.5.1), a warning is emitted and
   scikit-learn stand-ins with matching hyperparameters are used:
@@ -2070,8 +2070,7 @@ DEFAULT_EARLY_STOPPING_ROUNDS = 30
 # Cluster-level 10% internal validation split.
 INTERNAL_VALIDATION_FRACTION = 0.10
 DEFAULT_SMALL_SAMPLE_THRESHOLD = 2000
-# RidgeCV feature construction.
-FOURIER_ORDER = 3
+# RidgeCV cubic B-spline expansion on continuous x_cols.
 SPLINE_DF = 5
 SPLINE_DEGREE = 3
 MIN_XGBOOST_VERSION = (2, 0)
@@ -2387,32 +2386,43 @@ class GenericSklearnLearner(StageBLearner):
 
 
 class RidgeCVLearner(StageBLearner):
-  """Small-sample switch: standardised RidgeCV.
+  """Small-sample switch: standardised RidgeCV on ``x_cols``.
 
-  ``x`` must be the matrix of :func:`build_small_sample_features`; cubic
-  B-splines (5 df) are fitted *inside* the training fold on the continuous
-  numeric covariates (column indices ``spline_cols``).  ``RidgeCV`` handles
-  the J-output target natively (one model).
+  Receives the same numeric ``x_cols`` matrix as every other Stage B learner
+  (no implicit ``item_col`` / ``geo_col`` dummies or ``date_col`` Fourier
+  terms).  For each column with more than ``SPLINE_DF + 1`` distinct values in
+  the training fold, cubic B-splines (``SPLINE_DF`` df) are fitted alongside the
+  raw column inside that fold.  ``RidgeCV`` handles the J-output target natively
+  (one model).
   """
 
   kind = "ridge_cv"
 
-  def __init__(self, spline_cols: Sequence[int], n_features: int):
-    self.spline_cols = [int(c) for c in spline_cols]
-    self.n_features = int(n_features)
+  def __init__(self):
     self.alphas = np.logspace(-3, 3, 13)
 
-  def _make(self):
+  def _make(self, x_train: np.ndarray):
     """Builds a fresh, unfitted spline -> scaler -> RidgeCV pipeline.
 
-    B-splines are added for ``spline_cols`` next to a passthrough of all raw
-    columns; building it per fold keeps the knots inside the training data.
+    B-splines are added for training-fold columns with more than
+    ``SPLINE_DF + 1`` distinct values next to a passthrough of all raw columns;
+    choosing the columns and fitting the knots per fold keeps both strictly
+    inside the training data.
+
+    Args:
+      x_train: Training-fold covariate matrix of shape ``(n_train, p)``.
 
     Returns:
       An unfitted ``sklearn.pipeline.Pipeline``.
     """
+    n_features = int(x_train.shape[1]) if x_train.ndim == 2 else 0
+    spline_cols = [
+        j
+        for j in range(n_features)
+        if np.unique(x_train[:, j]).size > SPLINE_DF + 1
+    ]
     transformers = []
-    if self.spline_cols:
+    if spline_cols:
       transformers.append((
           "spline",
           preprocessing.SplineTransformer(
@@ -2421,9 +2431,9 @@ class RidgeCVLearner(StageBLearner):
               knots="quantile",
               extrapolation="linear",
           ),
-          self.spline_cols,
+          spline_cols,
       ))
-    transformers.append(("raw", "passthrough", list(range(self.n_features))))
+    transformers.append(("raw", "passthrough", list(range(n_features))))
     return pipeline.make_pipeline(
         compose.ColumnTransformer(transformers),
         preprocessing.StandardScaler(),
@@ -2432,10 +2442,11 @@ class RidgeCVLearner(StageBLearner):
 
   def fit_predict(self, x_train, y_train, groups_train, x_all, seed):
     del groups_train, seed
-    model = self._make()
+    x_train_arr = np.asarray(x_train, dtype=float)
+    model = self._make(x_train_arr)
     with warnings.catch_warnings():
       warnings.simplefilter("ignore")
-      model.fit(x_train, np.asarray(y_train, dtype=float))
+      model.fit(x_train_arr, np.asarray(y_train, dtype=float))
     return np.asarray(model.predict(x_all), dtype=float)
 
   def describe(self):
@@ -2444,61 +2455,11 @@ class RidgeCVLearner(StageBLearner):
         "params": {
             "alphas": [float(a) for a in self.alphas],
             "features": (
-                "one-hot(item_col, geo_col) + annual Fourier (order"
-                f" {FOURIER_ORDER}) + numeric covariates + cubic B-splines"
-                f" ({SPLINE_DF} df)"
+                "numeric covariates (x_cols) + per-fold cubic B-splines"
+                f" ({SPLINE_DF} df when nunique > {SPLINE_DF + 1})"
             ),
         },
     }
-
-
-def build_small_sample_features(
-    df: pd.DataFrame,
-    x_cols: Sequence[str],
-    item_col: Optional[str] = None,
-    geo_col: Optional[str] = None,
-    date_col: Optional[str] = None,
-) -> Tuple[np.ndarray, List[int], List[str]]:
-  """Feature matrix of the RidgeCV small-sample switch.
-
-  Columns: numeric covariates (raw), one-hot(``item_col``, ``geo_col``) and
-  annual Fourier terms ``sin/cos(2 pi k doy / 365.25)``, ``k = 1..3``.  The
-  cubic B-splines (5 df) of the continuous covariates are added inside the
-  learner so that their knots are fitted within the training fold.
-
-  Args:
-    df: The frame (D_sel), raw or normalised.
-    x_cols: Nuisance covariates.
-    item_col: Item identifier (optional).
-    geo_col: Geo identifier (optional).
-    date_col: Date column (optional).
-
-  Returns:
-    ``(matrix, spline_col_indices, column_names)``.
-  """
-  blocks: List[np.ndarray] = []
-  names: List[str] = []
-  spline_cols: List[int] = []
-  numeric = df[list(x_cols)].apply(pd.to_numeric, errors="coerce").fillna(0.0)
-  for j, col in enumerate(x_cols):
-    if int(numeric[col].nunique()) > SPLINE_DF + 1:
-      spline_cols.append(j)
-  blocks.append(numeric.to_numpy(dtype=float))
-  names.extend(list(x_cols))
-  for col in (item_col, geo_col):
-    if col and col in df.columns:
-      dummies = pd.get_dummies(df[col].astype(str), prefix=col, dtype=float)
-      blocks.append(dummies.to_numpy(dtype=float))
-      names.extend(list(dummies.columns))
-  if date_col and date_col in df.columns:
-    dates = pd.to_datetime(df[date_col], errors="coerce")
-    doy = dates.dt.dayofyear.fillna(1).to_numpy(dtype=float)
-    phase = 2.0 * np.pi * doy / 365.25
-    for k in range(1, FOURIER_ORDER + 1):
-      blocks.append(np.column_stack([np.sin(k * phase), np.cos(k * phase)]))
-      names.extend([f"fourier_sin_{k}", f"fourier_cos_{k}"])
-  matrix = np.column_stack(blocks) if blocks else np.zeros((len(df), 0))
-  return matrix, spline_cols, names
 
 
 @dataclasses.dataclass
@@ -2508,7 +2469,6 @@ class StageBLearners:
   y_learner: StageBLearner
   t_learner: StageBLearner
   small_sample: bool
-  uses_small_sample_features: bool
   messages: List[str] = dataclasses.field(default_factory=list)
 
   def describe(self) -> Dict[str, Any]:
@@ -2540,16 +2500,12 @@ def _tree_learner(
 def resolve_stage_b_learners(
     learner_cfg: Dict[str, Any],
     n_sel: int,
-    small_sample_spline_cols: Sequence[int] = (),
-    small_sample_n_features: int = 0,
 ) -> StageBLearners:
   """Resolves the fixed default learners.
 
   Args:
     learner_cfg: Output of :func:`resolve_learner_config`.
     n_sel: Rows in ``D_sel``.
-    small_sample_spline_cols: Spline column indices of the RidgeCV features.
-    small_sample_n_features: Width of the RidgeCV feature matrix.
 
   Returns:
     The :class:`StageBLearners`.
@@ -2557,14 +2513,10 @@ def resolve_stage_b_learners(
   threshold = int(learner_cfg.get("small_sample_threshold", 2000))
   model = str(learner_cfg.get("small_sample_model", "ridge_cv")).lower()
   if n_sel < threshold and model in ("ridge_cv", "ridgecv", "ridge"):
-    ridge = RidgeCVLearner(small_sample_spline_cols, small_sample_n_features)
     return StageBLearners(
-        y_learner=ridge,
-        t_learner=RidgeCVLearner(
-            small_sample_spline_cols, small_sample_n_features
-        ),
+        y_learner=RidgeCVLearner(),
+        t_learner=RidgeCVLearner(),
         small_sample=True,
-        uses_small_sample_features=True,
         messages=[
             f"Stage B learners: n_sel={n_sel} < small_sample_threshold="
             f"{threshold} -> RidgeCV for both nuisances."
@@ -2587,6 +2539,5 @@ def resolve_stage_b_learners(
       y_learner=y_learner,
       t_learner=t_learner,
       small_sample=False,
-      uses_small_sample_features=False,
       messages=messages,
   )

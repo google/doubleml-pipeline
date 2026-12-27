@@ -62,7 +62,9 @@ test_workflow.py; the ``geo=6, daily, no item_col`` case is run end to end in
 test_workflow_e2e.py.
 """
 
+import dataclasses
 import functools
+import inspect
 import json
 import os
 import re
@@ -147,9 +149,6 @@ def run_select_with_messages(
         n_jobs=1,
         se_cluster_labels=df["geo"].to_numpy(),
         se_cluster_key="geo",
-        item_col="item",
-        geo_col="geo",
-        date_col="date",
     )
   return result, [str(w.message) for w in caught]
 
@@ -530,7 +529,6 @@ class SeHelpersTest(unittest.TestCase):
             cluster_labels=df["geo"].to_numpy(), ml_models_y=["rf"],
             ml_models_t=["rf"], time_budget=1, n_jobs=1,
             se_cluster_labels=df["geo"].to_numpy(), se_cluster_key="geo",
-            item_col="item", geo_col="geo", date_col="date",
             fold_key_values=keys, fold_key_names=("geo", "block"),
         )
     r = results[False]
@@ -1047,7 +1045,7 @@ class BasisConditioningTest(unittest.TestCase):
           cluster_labels=df["geo"].to_numpy(), ml_models_y=["rf"],
           ml_models_t=["rf"], time_budget=1, n_jobs=1,
           se_cluster_labels=df["geo"].to_numpy(), se_cluster_key="geo",
-          item_col="item", geo_col="geo", date_col="date", t_max=t_max,
+          t_max=t_max,
       )
     self.assertEqual(r.t_max, t_max)
     self.assertEqual(r.n_above_t_max, int(np.sum(t > t_max)))
@@ -1211,7 +1209,7 @@ class LearnerResolutionTest(unittest.TestCase):
 
   def test_small_sample_switch(self):
     cfg = saturation.resolve_learner_config(None)
-    small = saturation.resolve_stage_b_learners(cfg, 1999, [0], 3)
+    small = saturation.resolve_stage_b_learners(cfg, 1999)
     self.assertTrue(small.small_sample)
     self.assertEqual(small.t_learner.kind, "ridge_cv")
     with warnings.catch_warnings():
@@ -1220,6 +1218,110 @@ class LearnerResolutionTest(unittest.TestCase):
     self.assertFalse(big.small_sample)
     self.assertIn(big.y_learner.kind, ("xgboost", "sklearn_hgb"))
     self.assertIn(big.t_learner.kind, ("xgboost", "sklearn_rf"))
+
+  def test_small_sample_uses_only_x_cols(self):
+    """Stage B RidgeCV receives only x_cols with no implicit dummies/Fourier."""
+    self.assertFalse(hasattr(saturation, "FOURIER_ORDER"))
+    self.assertFalse(hasattr(saturation, "build_small_sample_features"))
+    select_params = inspect.signature(alpha_selection.select_alpha).parameters
+    for removed in ("item_col", "geo_col", "date_col"):
+      self.assertNotIn(removed, select_params)
+    resolve_params = inspect.signature(
+        saturation.resolve_stage_b_learners
+    ).parameters
+    self.assertEqual(list(resolve_params), ["learner_cfg", "n_sel"])
+    field_names = {
+        f.name for f in dataclasses.fields(saturation.StageBLearners)
+    }
+    self.assertNotIn("uses_small_sample_features", field_names)
+
+    features_desc = saturation.RidgeCVLearner().describe()["params"]["features"]
+    self.assertIn("x_cols", features_desc)
+    self.assertNotIn("Fourier", features_desc)
+    self.assertNotIn("one-hot", features_desc)
+
+    df = helpers.saturating_panel(11, n_geo=6, n_weeks=20)
+    df["item"] = [f"item_{i % 5}" for i in range(len(df))]
+    widths = []
+    original = saturation.RidgeCVLearner.fit_predict
+
+    def recording(self_, x_train, y_train, groups_train, x_all, seed):
+      widths.append((x_train.shape[1], x_all.shape[1]))
+      return original(self_, x_train, y_train, groups_train, x_all, seed)
+
+    with mock.patch.object(saturation.RidgeCVLearner, "fit_predict", recording):
+      base = run_select(df, selection_cfg={"n_seeds": 2, "k_folds": 2})
+    self.assertTrue(widths)
+    self.assertTrue(all(w == (2, 2) for w in widths), widths)
+
+    # Changing date / geo / item while keeping x_cols and cluster labels fixed
+    # must not affect Stage B losses or alpha_hat.
+    df_alt = df.copy()
+    df_alt["date"] = df_alt["date"] + pd.Timedelta(days=137)
+    df_alt["item"] = [f"other_{i}" for i in range(len(df_alt))]
+    alt_clusters = df["geo"].to_numpy()
+    df_alt["geo"] = "constant_geo"
+    scaler = scalers.CausalDataScaler(standardize_cols=["X1", "X2", "sales"])
+    builder = functools.partial(
+        runner.build_cate_basis,
+        covariates_for_cate=["X1"],
+        cate_type="auto_additive",
+        cate_df=3,
+        cate_degree=2,
+        cate_intercept=False,
+    )
+    with warnings.catch_warnings():
+      warnings.simplefilter("ignore")
+      alt = alpha_selection.select_alpha(
+          df_sel=df_alt,
+          y_col="sales",
+          d_col="spend",
+          x_cols=["X1", "X2"],
+          basis_builder=builder,
+          scaler=scaler,
+          family="tanh",
+          saturation_cfg={},
+          selection_cfg={"n_seeds": 2, "k_folds": 2},
+          cluster_labels=alt_clusters,
+          ml_models_y=["rf"],
+          ml_models_t=["rf"],
+          time_budget=1,
+          n_jobs=1,
+          se_cluster_labels=alt_clusters,
+          se_cluster_key="geo",
+      )
+    np.testing.assert_allclose(
+        alt.mean_loss, base.mean_loss, rtol=0, atol=1e-12
+    )
+    self.assertAlmostEqual(alt.alpha_hat, base.alpha_hat, places=12)
+
+  def test_ridge_cv_selects_spline_cols_per_training_fold(self):
+    """Adds splines only when x_train has > SPLINE_DF + 1 unique values."""
+    learner = saturation.RidgeCVLearner()
+    x_binary_only = np.column_stack([
+        np.tile([0.0, 1.0], 10),
+        np.tile([0.0, 1.0, 2.0, 3.0, 4.0, 5.0], 4)[:20],
+    ])
+    pipe_low = learner._make(x_binary_only)  # pylint: disable=protected-access
+    names_low = [
+        name
+        for name, _, _ in pipe_low.named_steps["columntransformer"].transformers
+    ]
+    self.assertEqual(names_low, ["raw"])
+
+    x_mixed = np.column_stack([
+        np.tile([0.0, 1.0], 10),
+        np.linspace(0.0, 1.0, 20),
+    ])
+    pipe_mixed = learner._make(x_mixed)  # pylint: disable=protected-access
+    transformers_mixed = {
+        name: cols
+        for name, _, cols in pipe_mixed.named_steps[
+            "columntransformer"
+        ].transformers
+    }
+    self.assertEqual(transformers_mixed["spline"], [1])
+    self.assertEqual(transformers_mixed["raw"], [0, 1])
 
   def test_t_model_is_one_multi_output_model(self):
     """The T-model is ONE model with J outputs."""
@@ -1649,7 +1751,6 @@ def run_manual_grid_select(df, grid):
         cluster_labels=df["geo"].to_numpy(), ml_models_y=["rf"],
         ml_models_t=["rf"], time_budget=1, n_jobs=1,
         se_cluster_labels=df["geo"].to_numpy(), se_cluster_key="geo",
-        item_col="item", geo_col="geo", date_col="date",
     )
 
 
