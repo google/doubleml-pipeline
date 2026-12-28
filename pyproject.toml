@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "doubleml-pipeline"
-version = "0.2.7"
+version = "0.2.8"
 description = "A causal inference pipeline utilizing DoubleML and FLAML"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -20,6 +20,11 @@ dependencies = [
     "cloudpickle",
     "joblib"
 ]
+
+[project.urls]
+Homepage = "https://github.com/google/doubleml-pipeline"
+Repository = "https://github.com/google/doubleml-pipeline"
+Changelog = "https://github.com/google/doubleml-pipeline/blob/main/CHANGELOG.md"
 
 [project.optional-dependencies]
 dev = ["pytest", "mypy", "black", "isort"]

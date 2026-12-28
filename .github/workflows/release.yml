@@ -99,15 +99,53 @@ jobs:
             RELEASE_REF="HEAD"
           fi
           PREV_TAG=$(git describe --tags --abbrev=0 --match 'v*' --exclude "$TAG" "$RELEASE_REF" 2>/dev/null || true)
-          if [ -n "$PREV_TAG" ]; then
+          NOTES_FILE=$(mktemp)
+          trap 'rm -f "$NOTES_FILE"' EXIT
+          python3 - "$VERSION" "$NOTES_FILE" <<'PY'
+          import pathlib
+          import re
+          import sys
+
+          version, out_path = sys.argv[1], pathlib.Path(sys.argv[2])
+          changelog = pathlib.Path("CHANGELOG.md")
+          if changelog.is_file():
+            text = re.sub(
+                r"<!--.*?-->",
+                "",
+                changelog.read_text(encoding="utf-8"),
+                flags=re.DOTALL,
+            )
+            heading = re.compile(
+                rf"^##\s+\[{re.escape(version)}\](?:\s+-\s+\S+)?\s*$"
+            )
+            boundary = re.compile(r"^(?:##\s+|\[[^\]]+\]:\s+)")
+            lines = text.splitlines()
+            for idx, line in enumerate(lines):
+              if heading.match(line):
+                body = []
+                for rest in lines[idx + 1 :]:
+                  if boundary.match(rest):
+                    break
+                  body.append(rest)
+                section = "\n".join(body).strip()
+                if section:
+                  out_path.write_text(section + "\n", encoding="utf-8")
+                break
+          PY
+          if [ -s "$NOTES_FILE" ]; then
+            if [ -n "$PREV_TAG" ]; then
+              printf "\n**Full Changelog**: https://github.com/%s/compare/%s...%s\n" \
+                "$GITHUB_REPOSITORY" "$PREV_TAG" "$TAG" >> "$NOTES_FILE"
+            fi
+          elif [ -n "$PREV_TAG" ]; then
             COMMITS=$(git log "${PREV_TAG}..${RELEASE_REF}" --no-merges --pretty=format:"- %s (%h)")
-            NOTES=$(printf "## What's Changed\n\n%s\n\n**Full Changelog**: https://github.com/%s/compare/%s...%s\n" \
-              "$COMMITS" "$GITHUB_REPOSITORY" "$PREV_TAG" "$TAG")
+            printf "## What's Changed\n\n%s\n\n**Full Changelog**: https://github.com/%s/compare/%s...%s\n" \
+              "$COMMITS" "$GITHUB_REPOSITORY" "$PREV_TAG" "$TAG" > "$NOTES_FILE"
           else
             COMMITS=$(git log -n 50 "$RELEASE_REF" --no-merges --pretty=format:"- %s (%h)")
-            NOTES=$(printf "## What's Changed\n\n%s\n" "$COMMITS")
+            printf "## What's Changed\n\n%s\n" "$COMMITS" > "$NOTES_FILE"
           fi
           gh release create "$TAG" \
             --target "$GITHUB_SHA" \
             --title "$TAG" \
-            --notes "$NOTES"
+            --notes-file "$NOTES_FILE"
